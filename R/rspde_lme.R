@@ -1894,6 +1894,13 @@ predict.rspde_lme <- function(object,
     tilt <- 0
   }
 
+  ## For intrinsic models, one Cholesky factorization is used for the mean, the
+  ## variances and the samples, also for replicates with the same locations.
+  is_intrinsic <- inherits(new_rspde_obj, "intrinsicCBrSPDEobj")
+  post <- NULL
+  post_A <- NULL
+  post_var <- NULL
+
   for (repl_y in u_repl) {
     idx_repl <- repl_vec == repl_y
 
@@ -1960,15 +1967,26 @@ predict.rspde_lme <- function(object,
         y_repl <- y_repl - as.numeric(A_for_mu %*% hybrid_mu)
     }
 
-    Q_xgiveny <- t(A_repl) %*% A_repl / sigma_e^2 + Q
-    ## Q_xgiveny is SPD but can be numerically ill-conditioned for some
-    ## models. Recent Matrix versions make solve() hard-error on
-    ## near-singular matrices via a reciprocal-condition check
-    ## (.solve.checkCondBound) where older versions simply returned the
-    ## solution. Passing tol = 0 disables that guard and restores the
-    ## previous behaviour; for well-conditioned systems the result is
-    ## identical.
-    solveQ <- function(b) solve(Q_xgiveny, b, tol = 0)
+    if (is_intrinsic) {
+      if (is.null(post) || !identical(dim(post_A), dim(A_repl)) ||
+          !isTRUE(all.equal(post_A, A_repl))) {
+        post <- intrinsic_posterior(new_rspde_obj, Q, A_repl, sigma_e,
+                                    add_constant)
+        post_A <- A_repl
+        post_var <- NULL
+      }
+      solveQ <- post$solve
+    } else {
+      Q_xgiveny <- t(A_repl) %*% A_repl / sigma_e^2 + Q
+      ## Q_xgiveny is SPD but can be numerically ill-conditioned for some
+      ## models. Recent Matrix versions make solve() hard-error on
+      ## near-singular matrices via a reciprocal-condition check
+      ## (.solve.checkCondBound) where older versions simply returned the
+      ## solution. Passing tol = 0 disables that guard and restores the
+      ## previous behaviour; for well-conditioned systems the result is
+      ## identical.
+      solveQ <- function(b) solve(Q_xgiveny, b, tol = 0)
+    }
     mu_krig <- solveQ(as.vector(t(A_repl) %*% y_repl / sigma_e^2) - tilt)
 
     mu_krig <- Aprd %*% mu_krig
@@ -2010,8 +2028,15 @@ predict.rspde_lme <- function(object,
     }
 
     if (compute_variances) {
-      post_cov <- Aprd %*% solveQ(t(Aprd))
-      var_tmp <- pmax(diag(post_cov), 0)
+      if (is_intrinsic) {
+        if (is.null(post_var)) {
+          post_var <- post$variances(Aprd)
+        }
+        var_tmp <- post_var
+      } else {
+        post_cov <- Aprd %*% solveQ(t(Aprd))
+        var_tmp <- pmax(diag(post_cov), 0)
+      }
 
       if (!return_as_list) {
         # Append the current replicate's variance to the running vector,
@@ -2027,7 +2052,9 @@ predict.rspde_lme <- function(object,
 
     if (posterior_samples) {
       mean_tmp <- as.vector(mu_krig)
-      if(0) { #Old coviariance-based sampling code
+      if (is_intrinsic) {
+          X <- as.matrix(Aprd %*% post$sample(n_samples))
+      } else if(0) { #Old coviariance-based sampling code
           post_cov <- Aprd %*% solve(Q_xgiveny, t(Aprd))
           Z <- rnorm(dim(post_cov)[1] * n_samples)
           dim(Z) <- c(dim(post_cov)[1], n_samples)

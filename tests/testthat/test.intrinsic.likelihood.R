@@ -300,6 +300,157 @@ test_that("predictions use the same mean as the likelihood", {
   )
 })
 
+test_that("predictions agree with dense formulas for all models", {
+  s <- intrinsic_test_setup()
+  loc.pred <- c(0.5, 3.3, 3.4, 8.1)
+  Ap <- as.matrix(rSPDE.A1d(s$x, loc.pred))
+  y <- rnorm(s$N)
+  # kriging with a flat prior for the constant, unless the model is proper
+  krig <- function(op, noise, Ai = s$Ai, y. = y) {
+    proper <- op$beta == 0
+    V <- dense_cov(op, proper) + if (proper) 0 else 1e4
+    S <- solve(Ai %*% V %*% t(Ai) + diag(noise, length(y.)))
+    K <- Ap %*% V %*% t(Ai) %*% S
+    list(mean = as.vector(K %*% y.), 
+         cov = Ap %*% V %*% t(Ap) - K %*% Ai %*% V %*% t(Ap))
+  }
+  noise <- runif(s$N, 0.2, 0.6)
+  for (p in intrinsic_test_pars) {
+    op <- intrinsic_test_op(s, p[1], p[2], kappa = if (p[1] == 0) 0 else 1.5)
+    A <- make_A(op, s$loc)
+    Aprd <- make_A(op, loc.pred)
+    for (sd in list(s$sigma_e, noise)) {
+      k <- krig(op, sd^2)
+      pred <- predict(op, A = A, Aprd = Aprd, Y = y, sigma.e = sd, 
+                      compute.variances = TRUE)
+      expect_equal(pred$mean, k$mean, tolerance = 1e-3)
+      expect_equal(pred$variance, diag(k$cov), tolerance = 1e-3)
+    }
+  }
+  # joint distribution of the samples, for a model with singular blocks
+  op <- intrinsic_test_op(s, 1.3, 1.25)
+  X <- predict(op, A = make_A(op, s$loc), Aprd = make_A(op, loc.pred), Y = y, 
+               sigma.e = s$sigma_e, posterior_samples = TRUE, only_latent = TRUE,
+               n_samples = 50000)
+  k <- krig(op, s$sigma_e^2)
+  expect_lt(max(abs(rowMeans(X) - k$mean)), 0.02)
+  expect_lt(max(abs(cov(t(X)) - k$cov)), 0.02 * max(diag(k$cov)) + 0.005)
+
+  # replicates with the same and different locations
+  ind <- list(1:60, 1:60, 1:40, 1:60)
+  df <- do.call(rbind, lapply(1:4, function(r) data.frame(
+    x = s$loc[ind[[r]]], rep = r, y = rnorm(length(ind[[r]])))))
+  op <- update(op)
+  fit <- rspde_lme(
+    y ~ -1, data = df, loc = "x", repl = "rep", model = op, parallel = FALSE,
+    model_options = list(fix_alpha = 1.3, fix_beta = 1.25, fix_kappa = 1.5,
+                         fix_tau = 0.5, fix_sigma_e = s$sigma_e))
+  pred <- predict(fit, newdata = data.frame(x = loc.pred), loc = "x",
+                  compute_variances = TRUE, posterior_samples = TRUE, 
+                  n_samples = 20, return_as_list = TRUE)
+  for (r in 1:4) {
+    k <- krig(op, s$sigma_e^2, s$Ai[ind[[r]], ], df$y[df$rep == r])
+    expect_equal(pred$mean[[r]], k$mean, tolerance = 1e-3)
+    expect_equal(pred$variance[[r]], diag(k$cov), tolerance = 1e-3)
+    expect_equal(dim(pred$samples[[r]]), c(4, 20))
+  }
+})
+
+# Covariance of contrasts for the exact powers of the discretized operator
+spectral_cov <- function(op, f) {
+  ci <- 1 / sqrt(Matrix::diag(op$C))
+  e <- eigen(as.matrix(ci * Matrix::t(ci * op$G)), symmetric = TRUE)
+  ind <- seq_len(op$n - 1)
+  V <- ci * e$vectors[, ind]
+  D <- diag(op$n) - 1 / op$n
+  D %*% (V %*% (f(e$values[ind]) * t(V))) %*% D
+}
+irregular_mesh <- function() c(seq(0, 2, by = 0.05), seq(2.3, 10, by = 0.35))
+
+test_that("the blocks agree with the rational approximation on irregular meshes", {
+  x <- irregular_mesh()
+  D <- diag(length(x)) - 1 / length(x)
+  for (type in c("mesh", "brasil")) {
+    for (p in list(c(1.3, 1), c(1, 0.5), c(1.3, 0.5), c(0.4, 0.5), c(0.6, 1.4), 
+                   c(1.6, 1.7), c(0.7, 0))) {
+      op <- intrinsic.matern.operators(
+        kappa = 1.5, tau = 0.5, alpha = p[1], beta = p[2], loc_mesh = x, d = 1,
+        m_alpha = 2, m_beta = 3, type_rational_approximation = type)
+      l_max <- intrinsic_lambda_max(op$C, op$G)
+      g <- function(l, a, m, l_min, X, negative) {
+        if (a %% 1 == 0) return(l^-a)
+        cf <- intrinsic_rational_coefficients(a %% 1, m, type, X, negative)
+        y <- l / l_min
+        l_min^-a * y^-floor(a) * 
+          (cf$k + colSums(cf$r / outer(-cf$p, y, "+")))
+      }
+      f <- function(l) {
+        out <- g(l + 1.5^2, p[1], 2, 1.5^2, 1 + l_max / 1.5^2, FALSE) / 0.5^2
+        if (p[2] > 0) {
+          out <- out * g(l, p[2], 3, op$scaling, l_max / op$scaling, TRUE)
+        }
+        out
+      }
+      S <- D %*% dense_cov(op, p[2] < 1) %*% D
+      expect_equal(S, spectral_cov(op, f), tolerance = 1e-4, 
+                   ignore_attr = TRUE)
+    }
+  }
+})
+
+test_that("the default coefficients are accurate for all powers", {
+  l <- exp(seq(0, log(1e4), length.out = 1000))
+  for (negative in c(TRUE, FALSE)) {
+    for (s in c(1e-5, 0.1, 0.5, 0.9, 0.99999)) {
+      err <- sapply(1:4, function(m) {
+        cf <- intrinsic_rational_coefficients(s, m, "mesh", 1e4, negative)
+        expect_true(all(cf$r > 0) && cf$k > 0)
+        expect_true(all(cf$p < if (negative) 0 else 1))
+        max(abs(l^s * (cf$k + colSums(cf$r / outer(-cf$p, l, "+"))) - 1))
+      })
+      expect_true(all(diff(err) < 1e-6))
+      expect_lt(err[4], 0.01)
+    }
+  }
+  # the compiled and R versions of the solver give the same result
+  cf <- intrinsic_rational_coefficients(0.4, 3, "mesh", 1e4, TRUE)
+  rm(list = ls(intrinsic_cache), envir = intrinsic_cache)
+  op <- options(rSPDE.wl2.use.cpp = FALSE)
+  on.exit(options(op))
+  expect_equal(intrinsic_rational_coefficients(0.4, 3, "mesh", 1e4, TRUE), cf, 
+               tolerance = 1e-5)
+})
+
+test_that("the likelihood is close to that of the exact powers", {
+  x <- irregular_mesh()
+  set.seed(1)
+  loc <- runif(50, 0, 10)
+  y <- rnorm(50)
+  Ai <- as.matrix(rSPDE.A1d(x, loc))
+  D <- qr.Q(qr(cbind(1, diag(50))))[, 2:50] # contrasts
+  lik <- function(alpha, beta, exact) {
+    op <- intrinsic.matern.operators(
+      kappa = 1.5, tau = 0.5, alpha = alpha, beta = beta, loc_mesh = x, d = 1,
+      m_alpha = 3, m_beta = 4)
+    if (!exact) {
+      return(aux2_lme_intrinsic.loglike(
+        op, y, matrix(0, 0, 0), rep(1, 50), list("1" = make_A(op, loc)), 0.3, 
+        NULL, FALSE))
+    }
+    S <- spectral_cov(op, function(l) l^-beta * (1.5^2 + l)^-alpha / 0.5^2)
+    R <- chol(t(D) %*% (Ai %*% S %*% t(Ai) + 0.3^2 * diag(50)) %*% D)
+    -sum(log(diag(R))) - 49 / 2 * log(2 * pi) -
+      sum(backsolve(R, t(D) %*% y, transpose = TRUE)^2) / 2
+  }
+  for (alpha in c(0.4, 1, 1.3)) {
+    # including both sides of one, where the form of the model changes
+    for (beta in c(0.3, 0.8, 0.999, 1 - 1e-6, 1, 1 + 1e-6, 1.001, 1.4)) {
+      expect_equal(lik(alpha, beta, FALSE), lik(alpha, beta, TRUE), 
+                   tolerance = 0.02 / 50)
+    }
+  }
+})
+
 test_that("the exact likelihood does not depend on the reference", {
   s <- intrinsic_test_setup()
   y <- rnorm(s$N)

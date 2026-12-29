@@ -19,7 +19,7 @@ intrinsic.matern.operators(
   m_beta = 2,
   compute_higher_order = FALSE,
   return_block_list = FALSE,
-  type_rational_approximation = c("brasil", "chebfun", "chebfunLB"),
+  type_rational_approximation = c("mesh", "brasil", "chebfun", "chebfunLB"),
   fem_mesh_matrices = NULL,
   scaling = NULL,
   opts = NULL
@@ -62,8 +62,10 @@ should the block parts of the precision matrix be returned
 separately as a list?}
 
 \item{type_rational_approximation}{Which type of rational
-approximation should be used? The current types are
-"brasil", "chebfun" or "chebfunLB".}
+approximation should be used? The default, "mesh", computes coefficients that
+minimize the relative error over the range of eigenvalues of the discretized
+operator, which is what matters for the likelihood. The alternatives are the
+tabulated coefficients "brasil", "chebfun" and "chebfunLB".}
 
 \item{fem_mesh_matrices}{A list containing FEM-related matrices.
 The list should contain elements c0, g1, g2, g3, etc.}
@@ -119,6 +121,13 @@ conditions. Unless supplied, the scaling is computed as the lowest positive eige
 \code{sqrt(solve(c0))\%*\%g1\%*\%sqrt(solve(c0))}. opts provides a list of options for the
 numerical calculation of the scaling factor: \code{tol}, the relative tolerance
 on the eigenvalue, and \code{maxitr}, the maximum number of Lanczos steps.
+
+The errors of the likelihood due to the rational approximation decrease
+quickly with the orders \code{m_alpha} and \code{m_beta}. The range of eigenvalues is
+much larger for the intrinsic part, so \code{m_beta} should typically be larger
+than \code{m_alpha}; for large datasets, \code{m_beta = 4} can be needed, whereas
+\code{m_alpha = 1} often is enough if \code{kappa} is large. The number of blocks in the
+model is \code{(m_alpha + 1)(m_beta + 1)} if both \code{alpha} and \code{beta} are fractional.
 }
 \examples{
 x <- seq(from = 0, to = 10, length.out = 201)

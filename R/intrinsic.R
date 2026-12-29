@@ -22,8 +22,10 @@
 #' should the block parts of the precision matrix be returned
 #' separately as a list?
 #' @param type_rational_approximation Which type of rational
-#' approximation should be used? The current types are
-#' "brasil", "chebfun" or "chebfunLB".
+#' approximation should be used? The default, "mesh", computes coefficients that 
+#' minimize the relative error over the range of eigenvalues of the discretized
+#' operator, which is what matters for the likelihood. The alternatives are the 
+#' tabulated coefficients "brasil", "chebfun" and "chebfunLB".
 #' @param fem_mesh_matrices A list containing FEM-related matrices.
 #' The list should contain elements c0, g1, g2, g3, etc.
 #' @param scaling scaling factor, see details. 
@@ -68,11 +70,8 @@ intrinsic.operators <- function(tau = NULL,
                                 m = 1,
                                 compute_higher_order = FALSE,
                                 return_block_list = FALSE,
-                                type_rational_approximation = c(
-                                           "brasil",
-                                           "chebfun",
-                                           "chebfunLB"
-                                           ),
+                                type_rational_approximation = c("mesh", "brasil",
+                                                                "chebfun", "chebfunLB"),
                                 fem_mesh_matrices = NULL,
                                 scaling = NULL,
                                 opts = NULL) {
@@ -98,420 +97,133 @@ intrinsic.operators <- function(tau = NULL,
                                   scaling = scaling,
                                   opts = opts))
 }
-#' @name intrinsic.operators.internal
-#' @title Covariance-based approximations of intrinsic fields
-#' @description `intrinsic.operators.internal` is used for computing a
-#' covariance-based rational SPDE approximation of intrinsic
-#' fields on \eqn{R^d} defined through the SPDE
-#' \deqn{(-\Delta)^{\alpha/2}u = \mathcal{W}}{(-\Delta)^{\alpha/2}u = \mathcal{W}}
-#' @param alpha Smoothness parameter
-#' @param G The stiffness matrix of a finite element discretization
-#' of the domain of interest.
-#' @param C The mass matrix of a finite element discretization of
-#' the domain of interest.
-#' @param mesh An inla mesh.
-#' @param d The dimension of the domain.
-#' @param m The order of the rational approximation, which needs
-#' to be a positive integer.
-#' The default value is 2.
-#' @param compute_higher_order Logical. Should the higher order finite
-#' element matrices be computed?
-#' @param return_block_list Logical. For `type = "covariance"`,
-#' should the block parts of the precision matrix be returned
-#' separately as a list?
-#' @param type_rational_approximation Which type of rational
-#' approximation should be used? The current types are
-#' "brasil", "chebfun" or "chebfunLB".
-#' @param fem_mesh_matrices A list containing FEM-related matrices.
-#' The list should contain elements c0, g1, g2, g3, etc.
-#' @param scaling scaling factor.
-#' @param opts options for numerical calculation of scaling factor.
-#' @return `intrinsic.operators.internal` returns an object of
-#' class "CBrSPDEobj". This object is a list containing the
-#' following quantities:
-#' \item{C}{The mass lumped mass matrix.}
-#' \item{Ci}{The inverse of `C`.}
-#' \item{GCi}{The stiffness matrix G times `Ci`}
-#' \item{Gk}{The stiffness matrix G along with the higher-order
-#' FEM-related matrices G2, G3, etc.}
-#' \item{fem_mesh_matrices}{A list containing the mass lumped mass
-#' matrix, the stiffness matrix and
-#' the higher-order FEM-related matrices.}
-#' \item{m}{The order of the rational approximation.}
-#' \item{alpha}{The fractional power of the precision operator.}
-#' \item{type}{String indicating the type of approximation.}
-#' \item{d}{The dimension of the domain.}
-#' \item{type}{String indicating the type of approximation.}
-#' @details We use the covariance-based rational approximation of the
-#' fractional operator. It is assumed that a mean-zero contraint is imposed
-#' so that the equation has a unique solution. This contraint needs to be
-#' imposed while working with the model later.
+#' @name intrinsic_rational_coefficients
+#' @title Rational coefficients for the factors of the intrinsic models
+#' @description Coefficients of the approximation
+#' \deqn{\lambda^{-s} \approx k + \sum_{i=1}^m r_i/(\lambda - p_i)}
+#' for the fractional part s of the exponent of a factor of the operator. For
+#' `type = "mesh"`, they minimize the relative error, with equal weight for all
+#' log(lambda), on the interval \[1, l_max\] which contains the eigenvalues of
+#' the discretized operator. The likelihood depends on the relative error of the
+#' spectral density at all frequencies, whereas the tabulated coefficients
+#' control the absolute error, which is dominated by the low frequencies.
+#'
+#' With x = 1/lambda, this is the weighted-L2 problem of `rational_wl2.R` with
+#' weight x^(-2s) with respect to log(x), so the same solver is used.
+#' @param s The exponent, in (0,1).
+#' @param m The order.
+#' @param type `"mesh"` or one of the tabulated types.
+#' @param l_max The largest eigenvalue.
+#' @param negative If `TRUE`, the poles are at most -0.001, so that the terms are
+#' positive also at zero, which is where the constants are for the intrinsic
+#' factor. If `FALSE`, they are less than one.
+#' @return A list with r, p, and k.
 #' @noRd
-intrinsic.operators.internal <- function(C,
-                                G,
-                                mesh,
-                                alpha,
-                                m = 2,
-                                d,
-                                compute_higher_order = FALSE,
-                                return_block_list = FALSE,
-                                type_rational_approximation = c(
-                                  "brasil",
-                                  "chebfun",
-                                  "chebfunLB"
-                                ),
-                                fem_mesh_matrices = NULL,
-                                scaling = NULL,
-                                opts = NULL) {
-  type_rational_approximation <- type_rational_approximation[[1]]
-
-  if (is.null(fem_mesh_matrices)) {
-    if (!is.null(mesh)) {
-      d <- fmesher::fm_manifold_dim(mesh)
-      m_alpha <- floor(alpha)
-      m_order <- m_alpha + 1
-
-      if (d > 1) {
-        if (compute_higher_order) {
-          # fem <- INLA::inla.mesh.fem(mesh, order = m_alpha + 1)
-          fem <- fmesher::fm_fem(mesh, order = m_alpha + 1)
-        } else {
-          # fem <- INLA::inla.mesh.fem(mesh)
-          fem <- fmesher::fm_fem(mesh)
-        }
-
-        C <- fem$c0
-        G <- fem$g1
-        Ci <- Matrix::Diagonal(dim(C)[1], 1 / rowSums(C))
-        GCi <- G %*% Ci
-        CiG <- Ci %*% G
-        Gk <- list()
-        Gk[[1]] <- G
-        for (i in 2:m_order) {
-          Gk[[i]] <- fem[[paste0("g", i)]]
-        }
-      } else if (d == 1) {
-        # fem <- INLA::inla.mesh.fem(mesh, order = 2)
-        fem <- fmesher::fm_fem(mesh)
-        C <- fem$c0
-        G <- fem$g1
-        Ci <- Matrix::Diagonal(dim(C)[1], 1 / rowSums(C))
-        GCi <- G %*% Ci
-        CiG <- Ci %*% G
-        Gk <- list()
-        Gk[[1]] <- G
-        if (compute_higher_order) {
-          Gk[[2]] <- fem$g2
-          if (m_order > 2) {
-            for (i in 3:m_order) {
-              Gk[[i]] <- GCi %*% Gk[[i - 1]]
-            }
-          }
-        }
-      }
-    } else {
-      m_alpha <- floor(alpha)
-      m_order <- m_alpha + 1
-
-      ## get lumped mass matrix
-      C <- Matrix::Diagonal(dim(C)[1], rowSums(C))
-
-      ## get G_k matrix: k is up to m_alpha if alpha is integer,
-      # k is up to m_alpha + 1 otherwise.
-      # inverse lumped mass matrix
-      Ci <- Matrix::Diagonal(dim(C)[1], 1 / rowSums(C))
-
-      GCi <- G %*% Ci
-      CiG <- Ci %*% G
-      # create a list to store all the G_k matrix
-
-      Gk <- list()
-
-      Gk[[1]] <- G
-      # determine how many G_k matrices we want to create
-      if (compute_higher_order) {
-        for (i in 2:m_order) {
-          Gk[[i]] <- GCi %*% Gk[[i - 1]]
-        }
-      }
-    }
-
-    # create a list contains all the finite element related matrices
-    fem_mesh_matrices <- list()
-    fem_mesh_matrices[["c0"]] <- C
-    fem_mesh_matrices[["g1"]] <- G
-
-    if (compute_higher_order) {
-      for (i in 1:m_order) {
-        fem_mesh_matrices[[paste0("g", i)]] <- Gk[[i]]
-      }
-    }
-  } else {
-    C <- fem_mesh_matrices$c0
-    G <- fem_mesh_matrices$g1
-    Ci <- Matrix::Diagonal(dim(C)[1], 1 / rowSums(C))
-    GCi <- G %*% Ci
-    CiG <- Ci %*% G
-    m_alpha <- floor(alpha)
-    m_order <- m_alpha + 1
-    if (!is.null(mesh)) {
-      d <- fmesher::fm_manifold_dim(mesh)
-    }
-    Gk <- list()
-    Gk[[1]] <- G
-    for (i in 2:m_order) {
-      Gk[[i]] <- fem_mesh_matrices[[paste0("g", i)]]
-    }
+intrinsic_rational_coefficients <- function(s, m, type, l_max, negative) {
+  if (type != "mesh") {
+    return(interp_rational_coefficients(order = m, type_rational_approx = type,
+                                        type_interp = "spline", alpha = s))
   }
-  if (is.null(scaling)) {
-      Cd <- Diagonal(dim(C)[1], 1/sqrt(diag(C)))
-      Gg <- Cd%*%G%*%Cd
-      if(is.null(opts)) { 
-          opts = list(tol = 1e-10, maxitr = 300)
-      }
-      scaling <- rspde_lambda_min_nonzero(
-          as(Gg, "CsparseMatrix"), sqrt(diag(C)),
-          tol = if (is.null(opts$tol)) 1e-10 else opts$tol,
-          maxit = if (is.null(opts$maxitr)) 300 else opts$maxitr)
-      if(is.na(scaling)){
-          stop("Computation of scaling failed, provide the scaling manually or change opts to allow for higher maxitr or lower tol")
-      }
-  } else {
-      if (!is.numeric(scaling) || length(scaling) != 1 || scaling <= 0) {
-          stop("scaling must be a positive numeric value of length 1")
-      }
+  key <- paste(format(c(s, m, l_max), digits = 17), negative, collapse = " ")
+  if (!is.null(intrinsic_cache[[key]])) {
+    return(intrinsic_cache[[key]])
   }
-
-  if(alpha %% 1 == 0) {
-      L <- G / scaling
-      Q <- G
-      if (alpha > 1) {
-          for (k in 1:(alpha - 1)) {
-              Q <- Q %*% CiG
-          }
-      }
-      Q.frac <- Matrix::Diagonal(dim(G)[1])
-      Q.int <- Q
-      if (return_block_list) {
-          Q <- list(Q)
-      } else {
-          Q.int <- list(Q.int = Q, order = m_alpha)
-      }
-  } else { # fractional case 
-      L <- G / scaling
-      
-      CiL <- CiG / scaling
-      
-      if (m_alpha == 0) {
-          aux_mat <- Diagonal(dim(L)[1])
-      } else {
-          aux_mat <- CiL
-      }
-      
-      
-      if (return_block_list) {
-          Q.int <- aux_mat
-          
-          if (alpha %% 1 == 0) {
-              Q.frac <- Matrix::Diagonal(dim(L)[1])
-              Q <- G
-              
-              if (alpha > 1) {
-                  for (k in 1:(alpha - 1)) {
-                      Q <- Q %*% CiG
-                  }
-              }
-              Q.int <- Q
-          } else {
-              if (m == 0) {
-                  stop("Return block list does not work with m = 0, either increase m or set return_block_list to FALSE.")
-              }
-              Q.frac <- intrinsic.precision(
-                  alpha = alpha, rspde.order = m, dim = d,
-                  fem_mesh_matrices = fem_mesh_matrices, only_fractional = TRUE,
-                  return_block_list = TRUE,
-                  type_rational_approx = type_rational_approximation,
-                  scaling = scaling
-              )
-              
-              Q <- Q.frac
-              
-              if (m_alpha > 0) {
-                  for (j in seq_len(length(Q))) {
-                      for (i in 1:m_alpha) {
-                          Q[[j]] <- Q[[j]] %*% Q.int
-                      }
-                  }
-              }
-              Q.int <- list(Q.int = Q.int, order = m_alpha)
-          }
-      } else {
-          Q.int <- list(Q.int = kronecker(Diagonal(m + 1), aux_mat), order = m_alpha)
-          
-          if (alpha %% 1 == 0) {
-              Q.frac <- Matrix::Diagonal(dim(G)[1])
-              Q <- G
-              
-              if (alpha > 1) {
-                  for (k in 1:(alpha - 1)) {
-                      Q <- Q %*% CiL
-                  }
-              }
-              
-              Q.int <- list(Q.int = Q, order = m_alpha)
-          } else if (m > 0) {
-              Q.frac <- intrinsic.precision(
-                  alpha = alpha,
-                  rspde.order = m, dim = d,
-                  fem_mesh_matrices = fem_mesh_matrices, only_fractional = TRUE,
-                  type_rational_approx = type_rational_approximation,
-                  scaling = scaling
-              )
-              
-              Q <- Q.frac
-              
-              if (m_alpha > 0) {
-                  for (i in 1:m_alpha) {
-                      Q <- Q %*% Q.int$Q.int
-                  }
-              }
-          } else {
-              stop("m > 0 required for intrinsic fields")
-          }
-      }    
+  # The solver uses the terms 1/(1/x - 1 + b) with b >= exp(-5)
+  shift <- if (negative) 1 + 1e-3 - exp(-5) else 0
+  lambda <- exp(seq(0, log(max(l_max, 1.01)), length.out = 200))
+  x <- 1 / (lambda + shift)
+  w <- lambda^s
+  f <- rep(1, length(x))
+  # Continuation in the order, see rational.coefficients.wl2()
+  theta <- NULL
+  for (i in seq_len(m)) {
+    starts <- list(seq(0.05, 1, length.out = i) * log(max(lambda)))
+    if (i > 1) {
+      starts <- c(starts, wl2_insert_pole(theta, FALSE))
+    }
+    fits <- lapply(starts, function(th) {
+      wl2_lm_run("plain", x, w, f, th, k_term = TRUE)
+    })
+    theta <- fits[[which.min(vapply(fits, function(o) o$cost, 1))]]$theta
   }
-  
-
-  ## output
-  output <- list(
-    C = C, 
-    G = G, 
-    L = L, 
-    Ci = Ci, 
-    GCi = GCi, 
-    Gk = Gk,
-    fem_mesh_matrices = fem_mesh_matrices,
-    alpha = alpha, 
-    m = m, 
-    d = d,
-    Q.frac = Q.frac, 
-    Q.int = Q.int,
-    Q = Q, 
-    sizeC = dim(C)[1],
-    higher_order = compute_higher_order,
-    type_rational_approximation = type_rational_approximation,
-    return_block_list = return_block_list,
-    stationary = TRUE,
-    scaling = scaling
-  )
-  output$type <- "Covariance-Based intrinsic SPDE Approximation"
-  class(output) <- "CBrSPDEobj"
-  return(output)
+  theta <- sort(theta)
+  cf <- wl2_nnls(wl2_basis("plain", x, theta, TRUE) * w, f)
+  # A coefficient that is zero would give an infinite precision for that block
+  cf <- pmax(cf, 1e-10 * max(cf))
+  out <- list(r = cf[seq_len(m)], k = cf[m + 1],
+              p = 1 - shift - exp(pmin(pmax(theta, -5), 60)))
+  if (length(intrinsic_cache) >= 100) {
+    rm(list = ls(intrinsic_cache), envir = intrinsic_cache)
+  }
+  assign(key, out, envir = intrinsic_cache)
+  return(out)
 }
 
+intrinsic_cache <- new.env(parent = emptyenv())
 
-
-intrinsic.precision <- function(alpha, rspde.order, dim, fem_mesh_matrices,
-                                only_fractional = FALSE, return_block_list = FALSE,
-                                type_rational_approx = "chebfun",
-                                scaling = NULL) {
-  n_m <- rspde.order
-  m_alpha <- floor(alpha)
-  #mt <- get_rational_coefficients(n_m, type_rational_approx)
-  #row_nu <- round(1000 * cut_decimals(alpha))
-  #r <- unlist(mt[row_nu, 2:(1 + rspde.order)])
-  #p <- unlist(mt[row_nu, (2 + rspde.order):(1 + 2 * rspde.order)])
-  #k <- unlist(mt[row_nu, 2 + 2 * rspde.order])
-  coef <- interp_rational_coefficients(order = n_m, type_interp = "spline", alpha = alpha,
-                                       type_rational_approx = type_rational_approx)
-  r <- coef$r
-  p <- coef$p
-  k <- coef$k
-
-  if (!only_fractional) {
-    if (m_alpha == 0) {
-      L <- fem_mesh_matrices[["g1"]] / scaling
-      Q <- (L - p[1] * fem_mesh_matrices[["c0"]]) / r[1]
-      if (length(r) > 1) {
-        for (i in 2:length(r)) {
-          Q <- bdiag(Q, (L - p[i] * fem_mesh_matrices[["c0"]]) / r[i])
-        }
-      }
-    } else {
-      Malpha <- fem_mesh_matrices[[paste0("g", m_alpha)]] / scaling^m_alpha
-      Malpha2 <- fem_mesh_matrices[[paste0("g", m_alpha + 1)]] / scaling^(m_alpha + 1)
-
-      Q <- 1 / r[1] * (Malpha2 - p[1] * Malpha)
-
-      if (length(r) > 1) {
-        for (i in 2:length(r)) {
-          Q <- bdiag(Q, 1 / r[i] * (Malpha2 - p[i] * Malpha))
-        }
-      }
-    }
-
-
-    # add k_part into Q
-
-    if (m_alpha == 0) {
-      C <- fem_mesh_matrices[["c0"]]
-      Kpart <- Matrix::Diagonal(dim(C)[1], 1 / rowSums(C))
-    } else {
-      Kpart <- fem_mesh_matrices[[paste0("g", m_alpha)]] / scaling^m_alpha
-    }
-    Kpart <- Kpart / k
-
-    Q <- bdiag(Q, Kpart)
-
-    Q <- Q * scaling^(alpha)
-
-    return(Q)
-  } else {
-    L <- fem_mesh_matrices[["g1"]] / scaling
-
-    if (return_block_list) {
-      Q <- list()
-
-      Q[[length(Q) + 1]] <- scaling^alpha * (L - p[1] * fem_mesh_matrices[["c0"]]) / r[1]
-
-      if (n_m > 1) {
-        for (i in 2:(n_m)) {
-          Q[[length(Q) + 1]] <- scaling^alpha *
-            (L - p[i] * fem_mesh_matrices[["c0"]]) / r[i]
-        }
-      }
-      if (m_alpha == 0) {
-        C <- fem_mesh_matrices[["c0"]]
-        Kpart <- Matrix::Diagonal(dim(C)[1], 1 / rowSums(C))
-      } else {
-        Kpart <- fem_mesh_matrices[["c0"]]
-      }
-      Q[[length(Q) + 1]] <- scaling^alpha * Kpart / k
-
-      return(Q)
-    } else {
-      Q <- (L - p[1] * fem_mesh_matrices[["c0"]]) / r[1]
-
-      if (n_m > 1) {
-        for (i in 2:(n_m)) {
-          temp <- (L - p[i] * fem_mesh_matrices[["c0"]]) / r[i]
-          Q <- bdiag(Q, temp)
-        }
-      }
-      if (m_alpha == 0) {
-        C <- fem_mesh_matrices[["c0"]]
-        Kpart <- Matrix::Diagonal(dim(C)[1], 1 / rowSums(C))
-      } else {
-        Kpart <- fem_mesh_matrices[["c0"]]
-      }
-
-      Q <- bdiag(Q, Kpart / k)
-
-      Q <- Q * scaling^alpha
-
-      return(Q)
-    }
+#' @name intrinsic_factor
+#' @title Blocks of the precision matrix for one factor of the operator
+#' @description The precision matrix of the weights for the operator \eqn{T^a},
+#' with \eqn{T = C^{-1}(G + shift C)}, is \eqn{C T^a}. With the rational 
+#' approximation of the fractional part s of a, relative to the smallest 
+#' eigenvalue \eqn{l} of T, the blocks are 
+#' \eqn{l^s C T^{\lfloor a\rfloor}(T/l - p_i)/r_i} and 
+#' \eqn{l^s C T^{\lfloor a\rfloor}/k}. They are thus linear combinations of the
+#' two matrices \eqn{C T^{\lfloor a\rfloor}} and \eqn{C T^{\lfloor a\rfloor + 1}}.
+#' @param C,G Lumped mass matrix and stiffness matrix.
+#' @param Ci The inverse of C.
+#' @param shift,l_min The shift and the smallest (non-zero) eigenvalue of T.
+#' @param power The exponent a.
+#' @param m The order of the rational approximation.
+#' @param type The type of rational approximation.
+#' @return A list with the matrices `P` and a matrix `w` with one row of weights
+#' for each block.
+#' @noRd
+intrinsic_factor <- function(C, G, Ci, shift, l_min, power, m, type) {
+  K <- if (shift > 0) G + shift * C else G
+  CiK <- Ci %*% K
+  a <- floor(power)
+  s <- power - a
+  P <- if (a == 0) C else K
+  for (i in seq_len(max(a - 1, 0))) {
+    P <- P %*% CiK
   }
+  if (s == 0) {
+    return(list(P = list(P), w = matrix(1)))
+  }
+  if (m < 1) {
+    stop("The order of the rational approximation must be a positive integer.")
+  }
+  l_max <- (shift + intrinsic_lambda_max(C, G)) / l_min
+  cf <- intrinsic_rational_coefficients(s, m, type, l_max, negative = shift == 0)
+  w <- l_min^s * rbind(cbind(-cf$p / cf$r, 1 / (l_min * cf$r)), c(1 / cf$k, 0))
+  return(list(P = list(P, if (a == 0) K else P %*% CiK), w = unname(w)))
+}
+
+#' @name intrinsic_lambda_max
+#' @title Upper bound for the largest eigenvalue of C^{-1}G
+#' @description The Lanczos iterations converge from below, so there is a margin
+#' of one percent, and the Gershgorin bound is used if it is smaller. See 
+#' rspde.xmin().
+#' @noRd
+intrinsic_lambda_max <- function(C, G) {
+  c0 <- Matrix::diag(C)
+  bound <- max(Matrix::rowSums(abs(G)) / c0)
+  Ci2 <- Matrix::Diagonal(length(c0), 1 / sqrt(c0))
+  l <- wl2_lambda_max(Ci2 %*% G %*% Ci2)
+  if (is.finite(l) && l > 0) min(bound, 1.01 * l) else bound
+}
+
+#' @name intrinsic_blocks
+#' @title Combine the matrices of a factor to blocks
+#' @param P List of matrices.
+#' @param w Matrix of weights, with one row for each block.
+#' @return A list of matrices.
+#' @noRd
+intrinsic_blocks <- function(P, w) {
+  lapply(seq_len(nrow(w)), function(i) {
+    Reduce(`+`, lapply(which(w[i, ] != 0), function(j) w[i, j] * P[[j]]))
+  })
 }
 
 #' @name intrinsic.matern.operators
@@ -542,8 +254,10 @@ intrinsic.precision <- function(alpha, rspde.order, dim, fem_mesh_matrices,
 #' should the block parts of the precision matrix be returned
 #' separately as a list?
 #' @param type_rational_approximation Which type of rational
-#' approximation should be used? The current types are
-#' "brasil", "chebfun" or "chebfunLB".
+#' approximation should be used? The default, "mesh", computes coefficients that 
+#' minimize the relative error over the range of eigenvalues of the discretized
+#' operator, which is what matters for the likelihood. The alternatives are the 
+#' tabulated coefficients "brasil", "chebfun" and "chebfunLB".
 #' @param fem_mesh_matrices A list containing FEM-related matrices.
 #' The list should contain elements c0, g1, g2, g3, etc.
 #' @param scaling scaling factor, see details. 
@@ -573,7 +287,9 @@ intrinsic.precision <- function(alpha, rspde.order, dim, fem_mesh_matrices,
 #' matrix, the stiffness matrix and
 #' the higher-order FEM-related matrices.}
 #' \item{make_A}{Use [make_A()] to compute the projection matrix linking the field to observation locations.}
-#' \item{variogram}{A function to compute the variogram of the model at a specified node.}
+#' \item{variogram}{A function returning variances of increments between each
+#' interpolated field location and every mesh node. With `semi = TRUE` it
+#' returns half these variances.}
 #' \item{A}{Matrix that sums the components in the approximation to the mesh nodes.}
 #' \item{scaling}{The scaling used in the intrinsic part of the model.}
 #' @export
@@ -585,6 +301,13 @@ intrinsic.precision <- function(alpha, rspde.order, dim, fem_mesh_matrices,
 #' `sqrt(solve(c0))%*%g1%*%sqrt(solve(c0))`. opts provides a list of options for the 
 #' numerical calculation of the scaling factor: `tol`, the relative tolerance
 #' on the eigenvalue, and `maxitr`, the maximum number of Lanczos steps. 
+#' 
+#' The errors of the likelihood due to the rational approximation decrease 
+#' quickly with the orders `m_alpha` and `m_beta`. The range of eigenvalues is 
+#' much larger for the intrinsic part, so `m_beta` should typically be larger 
+#' than `m_alpha`; for large datasets, `m_beta = 4` can be needed, whereas 
+#' `m_alpha = 1` often is enough if `kappa` is large. The number of blocks in the
+#' model is `(m_alpha + 1)(m_beta + 1)` if both `alpha` and `beta` are fractional.
 #' 
 #' @examples
 #' x <- seq(from = 0, to = 10, length.out = 201)
@@ -620,10 +343,8 @@ intrinsic.matern.operators <- function(kappa,
                                        m_beta = 2,
                                        compute_higher_order = FALSE,
                                        return_block_list = FALSE,
-                                       type_rational_approximation = c(
-                                           "brasil", "chebfun",
-                                         "chebfunLB"
-                                       ),
+                                       type_rational_approximation = c("mesh", "brasil",
+                                                                "chebfun", "chebfunLB"),
                                        fem_mesh_matrices = NULL,
                                        scaling = NULL,
                                        opts = NULL) {
@@ -709,151 +430,71 @@ intrinsic.matern.operators <- function(kappa,
     stop("One must have alpha + beta > d/2")
   }
 
-  if (alpha > 0 && beta > 0 && kappa > 0) {
-    op1 <- CBrSPDE.matern.operators(
-      C = C, G = G, mesh = mesh, nu = alpha - d / 2, kappa = kappa, tau = tau,
-      fem_mesh_matrices = fem_mesh_matrices,
-      m = m_alpha, d = d, compute_higher_order = compute_higher_order,
-      return_block_list = TRUE,
-      type_rational_approximation = type_rational_approximation[[1]]
-    )
-    
-    if (is.list(op1$Q)) {
-        Q.list1 <- op1$Q
-    } else {
-        Q.list1 <- list(op1$Q)
-    }
-    
-    op2 <- intrinsic.operators.internal(
-      C = C, G = G, mesh = mesh, alpha = beta,
-      m = m_beta, d = d, compute_higher_order = compute_higher_order,
-      return_block_list = TRUE, fem_mesh_matrices = fem_mesh_matrices,
-      type_rational_approximation = type_rational_approximation[[1]],
-      scaling = scaling
-    )
-    
-    if (is.list(op2$Q)) {
-        Q.list2 <- op2$Q
-    } else {
-        Q.list2 <- list(op2$Q)
-    }
-    
-    scaling <- op2$scaling
-    block_list <- list()
-    
-    
-    m1 <- length(Q.list1)
-    m2 <- length(Q.list2)
-    k <- 1
-    if (return_block_list) {
-      Q <- list()
-    }
-    Q_list <- list(Qproper = Q.list1,
-                   Qintrinsic = Q.list2)
-    #check for K parts 
-    fix_alpha <- FALSE
-    if(!(alpha %% 1 == 0) && floor(alpha) == 0) {
-        fix_alpha = TRUE
-    }
-    fix_beta <- FALSE
-    if(!(beta %% 1 == 0) && floor(beta) == 0) {
-        fix_beta = TRUE
-    }
-    for (i in 1:m1) {
-      for (j in 1:m2) {
-          if(fix_alpha && i==m1) {
-              Qij <- op1$C %*% Q.list1[[i]] %*% Q.list2[[j]] 
-          } else if(fix_beta && j==m2) {
-              Qij <-  op1$Ci %*% Q.list1[[i]] %*% Q.list2[[j]] #Q.list1[[i]] %*% Q.list2[[j]] %*% op1$C
-          } else {
-              Qij <- Q.list1[[i]] %*% op1$Ci %*% Q.list2[[j]]
-          }
-        if (return_block_list) {
-          Q[[k]] <- Qij
-        } else {
-          if (i == 1 && j == 1) {
-            Q <- Qij
-          } else {
-            Q <- bdiag(Q, Qij)
-          }
-        }
-        k <- k + 1
-      }
-    }
-    n <- dim(op1$C)[1]
-    A <- kronecker(matrix(rep(1, m1 * m2), 1, m1 * m2), Diagonal(n))    
-  } else if (alpha > 0 && kappa > 0) {
-    op1 <- CBrSPDE.matern.operators(
-      C = C, G = G, mesh = mesh, nu = alpha - d / 2, kappa = kappa, tau = tau,
-      fem_mesh_matrices = fem_mesh_matrices,
-      m = m_alpha, d = d, compute_higher_order = compute_higher_order,
-      return_block_list = TRUE,
-      type_rational_approximation = type_rational_approximation[[1]]
-    )
-    if (is.list(op1$Q)) {
-      Q.list1 <- op1$Q
-    } else {
-      Q.list1 <- list(op1$Q)
-    }
-    m1 <- length(Q.list1)
-    if (!return_block_list) {
-      for (i in 1:m1) {
-        if (i == 1) {
-          Q <- Q.list1[[i]]
-        } else {
-          Q <- bdiag(Q, Q.list1[[i]])
-        }
-      }
-    } else {
-      Q <- Q.list1
-    }
-    Q_list <- list(Qproper = Q.list1,
-                   Qintrinsic = NULL)
-    
-    n <- dim(op1$C)[1]
-    A <- kronecker(matrix(rep(1, m1), 1, m1), Diagonal(n))
-  } else if (beta > 0) {
-    if (kappa == 0) {
-      alpha_beta <- alpha + beta
-    } else {
-      alpha_beta <- beta
-    }
-    op1 <- intrinsic.operators.internal(
-      C = C, G = G, mesh = mesh, alpha = alpha_beta,
-      m = m_beta, d = d, compute_higher_order = compute_higher_order,
-      return_block_list = TRUE, fem_mesh_matrices = fem_mesh_matrices,
-      type_rational_approximation = type_rational_approximation[[1]],
-      scaling = scaling
-    )
-    scaling <- op1$scaling
-    if (is.list(op1$Q)) {
-      Q.list1 <- lapply(op1$Q, function(x) { x * tau^2})
-    } else {
-      Q.list1 <- list(op1$Q*tau^2)
-    }
-    m1 <- length(Q.list1)
-    if (!return_block_list) {
-      for (i in 1:m1) {
-        if (i == 1) {
-          Q <- Q.list1[[i]]
-        } else {
-          Q <- bdiag(Q, Q.list1[[i]])
-        }
-      }
-    } else {
-      Q <- Q.list1
-    }
-    Q_list <- list(Qintrinsic = Q.list1,
-                   Qproper = NULL)
-    n <- dim(op1$C)[1]
-
-    A <- kronecker(matrix(rep(1, m1), 1, m1), Diagonal(n))    
+  type_rational_approximation <- match.arg(
+    type_rational_approximation[[1]], 
+    c("mesh", "brasil", "chebfun", "chebfunLB")
+  )
+  
+  if (!is.null(fem_mesh_matrices)) {
+    C <- fem_mesh_matrices[["c0"]]
+    G <- fem_mesh_matrices[["g1"]]
   }
-
-  n <- dim(op1$C)[1]
-  m1 <- max(c(length(Q_list$Qproper),1))
-  m2 <- max(c(length(Q_list$Qintrinsic),1))
-  m <- m1*m2
+  # The approximation is a function of the operator C^{-1}G, with the lumped C
+  C <- Matrix::Diagonal(dim(C)[1], Matrix::rowSums(C))
+  Ci <- Matrix::Diagonal(dim(C)[1], 1 / Matrix::diag(C))
+  n <- dim(C)[1]
+  
+  # For kappa = 0, there is only one factor
+  power_proper <- if (kappa > 0) alpha else 0
+  power_intrinsic <- if (kappa > 0) beta else alpha + beta
+  
+  factors <- list()
+  if (power_proper > 0) {
+    factors$Qproper <- intrinsic_factor(
+      C, G, Ci, shift = kappa^2, l_min = kappa^2, power = power_proper, 
+      m = m_alpha, type = type_rational_approximation
+    )
+  }
+  if (power_intrinsic > 0) {
+    if (is.null(scaling)) {
+      Cd <- Diagonal(n, 1/sqrt(Matrix::diag(C)))
+      scaling <- rspde_lambda_min_nonzero(
+        as(Cd %*% G %*% Cd, "CsparseMatrix"), sqrt(Matrix::diag(C)),
+        tol = if (is.null(opts$tol)) 1e-10 else opts$tol,
+        maxit = if (is.null(opts$maxitr)) 300 else opts$maxitr)
+      if (is.na(scaling)) {
+        stop("Computation of scaling failed, provide the scaling manually or change opts to allow for higher maxitr or lower tol")
+      }
+    } else if (!is.numeric(scaling) || length(scaling) != 1 || scaling <= 0) {
+      stop("scaling must be a positive numeric value of length 1")
+    }
+    factors$Qintrinsic <- intrinsic_factor(
+      C, G, Ci, shift = 0, l_min = scaling, power = power_intrinsic, 
+      m = m_beta, type = type_rational_approximation
+    )
+  }
+  factors[[1]]$w <- tau^2 * factors[[1]]$w
+  Q_list <- list(Qproper = NULL, Qintrinsic = NULL)
+  Q_list[names(factors)] <- lapply(factors, function(f) intrinsic_blocks(f$P, f$w))
+  
+  if (length(factors) == 2) {
+    # The blocks are Q_i C^{-1} Q_j, which are linear combinations of at most
+    # four products.
+    f1 <- factors[[1]]
+    f2 <- factors[[2]]
+    P <- unlist(lapply(f1$P, function(P1) {
+      lapply(f2$P, function(P2) P1 %*% Ci %*% P2)
+    }), recursive = FALSE)
+    Q <- intrinsic_blocks(P, kronecker(f1$w, f2$w))
+  } else {
+    Q <- Q_list[[names(factors)]]
+  }
+  m <- length(Q)
+  if (!return_block_list) {
+    Q <- if (m == 1) Q[[1]] else bdiag(Q)
+  }
+  A <- kronecker(matrix(1, 1, m), Diagonal(n))
+  
   variogram <- function(loc, semi = FALSE) {
     if(return_block_list) { 
         QQ <- Q[[1]]
@@ -910,9 +551,9 @@ intrinsic.matern.operators <- function(kappa,
           if(singular) {
               vars[-index, i] <- selected_inv_diag(QQ[-index,-index])
           } else {
-              v <- selected_inv_diag(QQ)
-              cov.index <- as.vector(solve(QQ, as.numeric(seq_len(n) == index)))
-              vars[, i] <- v + v[index] - 2*cov.index
+              inv <- selected_inv(QQ, Diagonal(n))
+              v <- Matrix::diag(inv$V)
+              vars[, i] <- v + v[index] - 2*inv_column(inv$R, index)
               vars[index, i] <- 0
           }
       }
@@ -924,10 +565,10 @@ intrinsic.matern.operators <- function(kappa,
     return(out)
   }
   out <- list(
-    C = op1$C, 
-    G = op1$G, 
-    Ci = op1$Ci, 
-    GCi = op1$GCi,
+    C = C, 
+    G = G, 
+    Ci = Ci, 
+    GCi = G %*% Ci,
     Q = Q,
     Q_list = Q_list,
     alpha = alpha, 
@@ -937,9 +578,9 @@ intrinsic.matern.operators <- function(kappa,
     m_alpha = m_alpha, 
     m_beta = m_beta, 
     m = m,
-    n = dim(C)[1],
+    n = n,
     d = d,
-    type_rational_approximation = type_rational_approximation[[1]],
+    type_rational_approximation = type_rational_approximation,
     higher_order = compute_higher_order,
     return_block_list = return_block_list,
     stationary = TRUE,
@@ -1362,14 +1003,11 @@ predict.intrinsicCBrSPDEobj <- function(object,
     if (length(sigma.e) == 1) {
         if (sigma.e == 0) {
             no_nugget <- TRUE
-        } else {
-            Q.e <- Diagonal(n) / sigma.e^2
         }
     } else {
         if (length(sigma.e) != n) {
             stop("the length of sigma.e does not match the number of observations")
         }
-        Q.e <- Diagonal(length(sigma.e), 1 / sigma.e^2)
     }
     
     if(length(mu) == 1) {
@@ -1411,25 +1049,15 @@ predict.intrinsicCBrSPDEobj <- function(object,
             Aprd <- cbind(Aprd, 1)
             mu <- c(mu, 0)
         }
-        Q <- object$Q
-        
-        Q.p <- (t(A) %*% Q.e %*% A) + Q
-        
-        R.p <- Matrix::Cholesky(Q.p, perm = TRUE, LDL = TRUE)
-        diag_L <- diag(R.p)
-        ind <- diag_L > .Machine$double.eps^0.5
-        P <- expand1(R.p, which = "P1")
-        L <- expand1(R.p, which = "L1")
-        di <- rep(0,length(ind))
-        di[ind] <- 1/diag_L[ind]
-        Di<- Diagonal(length(ind),di)
-    
-        mu_xgiveny <- mu + t(P)%*%solve(t(L), Di %*% solve(L, P %*% (as.vector(t(A) %*% (Y - A %*% mu) / sigma.e^2) - tilt)))
+        # the factorization is reused for the variances and samples
+        post <- intrinsic_posterior(object, object$Q, A, sigma.e, add_constant)
+        mu_xgiveny <- mu + post$solve(
+            as.vector(t(A) %*% ((Y - A %*% mu) / sigma.e^2)) - tilt)
     
         out$mean <- as.vector(Aprd %*% mu_xgiveny) + mean_prd
         
         if (compute.variances) {
-            out$variance <- diag(Aprd %*% t(P)%*%solve(t(L), Di %*% solve(L, P %*% t(Aprd)) ))
+            out$variance <- post$variances(Aprd)
         }
     } else {
         Q <- object$Q
@@ -1447,17 +1075,7 @@ predict.intrinsicCBrSPDEobj <- function(object,
     
     if (posterior_samples) {
         if (!no_nugget) {
-            Z <- rnorm(dim(object$Q)[1] * n_samples)
-            dim(Z) <- c(dim(object$Q)[1], n_samples)
-            
-            di <- rep(0,length(ind))
-            di[ind] <- 1/sqrt(diag_L[ind])
-            Di.sqrt <- Diagonal(length(ind),di)
-            
-            X <- as.matrix(t(P)%*%solve(t(L), Di.sqrt %*% Z))
-            
-            X <- X + kronecker(as.matrix(mu_xgiveny), matrix(rep(1,n_samples),1,n_samples))
-            X <- Aprd %*% X + mean_prd
+            X <- as.matrix(Aprd %*% post$sample(n_samples)) + out$mean
             if (!only_latent) {
                 X <- X + matrix(rnorm(n_samples * dim(Aprd)[1], sd = sigma.e), nrow = dim(Aprd)[1])
             }
@@ -1678,14 +1296,15 @@ half_logdet <- function(R) {
 #' @param M A sparse symmetric matrix which is non-zero at the elements of the 
 #' inverse to compute.
 #' @return A list with `V`, a sparse symmetric matrix with the elements of the
-#' inverse, and `ld`, half of the log-determinant of Q.
+#' inverse, `ld`, half of the log-determinant of Q, and `R`, the Cholesky
+#' factorization of Q, which should be reused if other solves are needed.
 #' @noRd
 selected_inv <- function(Q, M) {
     # include the pattern, with explicit zeros, in the matrix to factorize
     R <- intrinsic_cholesky(Q + 0*M)
     V <- excursions::selected.inverse(
         L = R, pattern = M, max.threads = getOption("rSPDE.max.threads", 0))
-    return(list(V = V, ld = half_logdet(R)))
+    return(list(V = V, ld = half_logdet(R), R = R))
 }
 
 #' Diagonal of the inverse of a sparse symmetric positive definite matrix
@@ -1694,6 +1313,14 @@ selected_inv <- function(Q, M) {
 #' @noRd
 selected_inv_diag <- function(Q) {
     Matrix::diag(selected_inv(Q, Diagonal(nrow(Q)))$V)
+}
+
+#' Column of the inverse of a matrix, from its Cholesky factorization
+#' @param R Factorization from intrinsic_cholesky().
+#' @param index The column.
+#' @noRd
+inv_column <- function(R, index) {
+    as.vector(solve(R, as.numeric(seq_len(nrow(R)) == index), system = "A"))
 }
 
 #' Should a flat constant be added to the field?
@@ -1763,8 +1390,7 @@ intrinsic_variogram_setup <- function(object, A_list, index = 1) {
         } else {
             Vi <- selected_inv(Q, M)
             V <- V + Vi$V
-            cov.index <- cov.index + 
-                as.vector(solve(Q, as.numeric(seq_len(n) == index)))
+            cov.index <- cov.index + inv_column(Vi$R, index)
         }
         ld <- ld + Vi$ld
     }
@@ -1891,7 +1517,7 @@ aux2_lme_intrinsic.loglike <- function(object, y, X_cov, repl, A_list, sigma_e,
     # fixed at one node in all blocks but one. With the same normalization as in
     # the prior, this gives a factor n per block and no dependence on m. The 
     # likelihood does not depend on which solution is used for the mean.
-    pin.p <- pin[-1]
+    pin.p <- if(nz > 0) pin[-intrinsic_main_block(object, Q)] else pin
     nz.p <- length(pin.p)
     keep <- setdiff(seq_len(N), pin.p)
     
@@ -1959,6 +1585,86 @@ aux2_lme_intrinsic.loglike <- function(object, y, X_cov, repl, A_list, sigma_e,
         }
     }
     return(as.double(l))
+}
+
+#' @name intrinsic_main_block
+#' @title The block with the smallest precision
+#' @description Constants are only identified by the data in the block where no
+#' node is fixed. This should be a block with a large variance, since the 
+#' information is lost in the rounding errors of a block with a precision that
+#' is many orders of magnitude larger, which there are when the fractional part 
+#' of beta is close to zero.
+#' @param object The model object from intrinsic.matern.operators()
+#' @param Q Prior precision.
+#' @return The index of the block.
+#' @noRd
+intrinsic_main_block <- function(object, Q) {
+    q <- Matrix::diag(Q)[seq_len(object$n * object$m)]
+    which.min(colSums(matrix(q, object$n, object$m)))
+}
+
+#' Posterior distribution of the latent field of an intrinsic model
+#'
+#' All computations use one Cholesky factorization of the posterior precision.
+#' For models with several singular blocks, the posterior precision is singular,
+#' since only the sum of the constants of the blocks is identified. One node is
+#' therefore fixed at zero in all blocks but one, which does not affect the sum
+#' of the blocks.
+#' @param object The model object from intrinsic.matern.operators()
+#' @param Q Prior precision, including the additional constant if it is used.
+#' @param A Observation matrix, with the same number of columns as Q.
+#' @param sigma_e Standard deviation of the noise, a value or a vector.
+#' @param add_constant The value from intrinsic_add_constant()
+#' @return List of functions: `solve` for solving with the precision,
+#' `variances` for the variances of A %*% u, and `sample` for zero-mean samples.
+#' @noRd
+intrinsic_posterior <- function(object, Q, A, sigma_e, add_constant) {
+    N <- nrow(Q)
+    singular <- if(object$kappa == 0) {
+        object$alpha + object$beta >= 1
+    } else {
+        object$beta >= 1
+    }
+    pin <- integer(0)
+    if(singular) {
+        pin <- object$n*(seq_len(object$m) - 1) + 1
+        if(!add_constant) {
+            pin <- pin[-intrinsic_main_block(object, Q)]
+        }
+    }
+    keep <- setdiff(seq_len(N), pin)
+    Q.p <- (Q + t(A) %*% (A / sigma_e^2))[keep, keep]
+    R <- tryCatch(intrinsic_cholesky(Q.p), error = function(e) NULL)
+    if(is.null(R) || !is.finite(half_logdet(R))) {
+        stop("The posterior precision matrix is not numerically positive ",
+             "definite. This can happen if alpha or beta is too large for the ",
+             "mesh.")
+    }
+    expand <- function(x) {
+        x <- as.matrix(x)
+        out <- matrix(0, N, ncol(x))
+        out[keep, ] <- x
+        out
+    }
+    list(
+        solve = function(b) {
+            as.vector(expand(solve(R, b[keep], system = "A")))
+        },
+        variances = function(A) {
+            # in parts, since the solutions are dense
+            At <- t(A)[keep, , drop = FALSE]
+            ind <- seq_len(ncol(At))
+            out <- lapply(split(ind, ceiling(ind / 500)), function(i) {
+                b <- solve(R, as.matrix(At[, i, drop = FALSE]), system = "P")
+                colSums(as.matrix(solve(R, b, system = "L"))^2)
+            })
+            as.vector(unlist(out, use.names = FALSE))
+        },
+        sample = function(n_samples) {
+            Z <- matrix(rnorm(length(keep) * n_samples), ncol = n_samples)
+            expand(solve(R, solve(R, Z, system = "Lt"), system = "Pt"))
+        }
+    )
 }
 
 #' Group equal matrices

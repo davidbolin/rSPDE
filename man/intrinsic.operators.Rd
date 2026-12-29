@@ -16,7 +16,7 @@ intrinsic.operators(
   m = 1,
   compute_higher_order = FALSE,
   return_block_list = FALSE,
-  type_rational_approximation = c("brasil", "chebfun", "chebfunLB"),
+  type_rational_approximation = c("mesh", "brasil", "chebfun", "chebfunLB"),
   fem_mesh_matrices = NULL,
   scaling = NULL,
   opts = NULL
@@ -52,8 +52,10 @@ should the block parts of the precision matrix be returned
 separately as a list?}
 
 \item{type_rational_approximation}{Which type of rational
-approximation should be used? The current types are
-"brasil", "chebfun" or "chebfunLB".}
+approximation should be used? The default, "mesh", computes coefficients that
+minimize the relative error over the range of eigenvalues of the discretized
+operator, which is what matters for the likelihood. The alternatives are the
+tabulated coefficients "brasil", "chebfun" and "chebfunLB".}
 
 \item{fem_mesh_matrices}{A list containing FEM-related matrices.
 The list should contain elements c0, g1, g2, g3, etc.}

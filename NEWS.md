@@ -15,8 +15,12 @@
 * When `alpha` is estimated for intrinsic models, it is now limited to values
   where the likelihood is numerically accurate, which depend on the mesh,
   `kappa` and `beta`, and are at most 10.
-* The likelihood of the intrinsic models is faster, in particular for large
-  `alpha`. The option `rSPDE.max.threads` sets the number of threads for the
+* The rational approximation of the intrinsic models is by default computed for
+  the range of frequencies of the mesh, `type_rational_approximation = "mesh"`,
+  which gives much more accurate likelihoods for the same order. The earlier
+  approximation is available as `"brasil"`.
+* The likelihood and predictions of the intrinsic models are faster, in 
+  particular for large `alpha`. The option `rSPDE.max.threads` sets the number of threads for the
   mean correction.
 * The excursions package is now imported, and used for the intrinsic models.
 
