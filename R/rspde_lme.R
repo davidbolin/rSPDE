@@ -40,11 +40,22 @@
 #' @param rspde_order The order of the rational approximation to be used while 
 #' fitting the model. If not given, the order from the model object will be used.
 #' Not used for spatio-temporal models.
-#' @param mean_correction If TRUE, use mean correction for intrinsic models. Default FALSE. 
+#' @param mean_correction Only used for intrinsic models from 
+#' [intrinsic.matern.operators()]. If TRUE, the model is fitted as a spatial 
+#' extreme value model. The likelihood is then the exponent measure density of 
+#' the Hüsler-Reiss distribution with the variogram of the field, which up to a 
+#' constant is the likelihood of the corresponding r-Pareto process for risk 
+#' functionals such as the value at one location or the spatial average on the 
+#' exponential scale. The model cannot have an intercept, or other covariates 
+#' that are constant within each replicate, since this likelihood is then 
+#' unbounded. Default FALSE. 
 #' @param previous_fit An object of class `rspde_lme`. Use the fitted coefficients as starting values.
 #' @param fix_coeff If using a previous fit, should all coefficients be fixed at the starting values?
 #' @param model_options A list containing additional options to be used in the model. This will take preference over the values extracted from previous_fit. Currently, it is possible to fix parameters during the estimation or change the starting values of the parameters. The general structure of the elements of the list is `fix_parname` and `start_parname`, where `parname` stands for the name of the parameter. If `fix_parname` is not `NULL`, then the model will be fitted with the `parname` being fixed at the value that was passed. If `start_parname` is not `NULL`, the model will be fitted using the value passed as starting value for `parname`. For 'rSPDE' and 'rSPDE1d' models, the possible elements of the list are `fix_sigma_e`, `start_sigma_e`, `fix_nu`, `start_nu`, `fix_sigma`, `start_sigma`, `fix_range`, `start_range`. Alternatively, one can also use the elements `fix_sigma_e`, `start_sigma_e`, `fix_nu`, `start_nu`, `fix_tau`, `start_tau`, `fix_kappa`, `start_kappa`. For 'spacetime' models, the possible elements of the list are `fix_sigma_e`, `start_sigma_e`, `fix_kappa`, `start_kappa`, `fix_sigma`, `start_sigma`, `fix_gamma`, `start_gamma`, `fix_rho`, `start_rho`. For dimension 2, the second coordinate of `rho` has name `rho2` and must be passed as `start_rho2` and `fix_rho2`. For 'rSPDE2d' models, the possible elements of the list are `fix_sigma_e`, `start_sigma_e`, `fix_nu`, `start_nu`, `fix_sigma`, `start_sigma`, `fix_hx`, `start_hx`, `fix_hy`, `start_hy`, `fix_hxy`, `start_hxy`. For nonstationary models, we have two options: the first is to pass the starting values as a vector with name `start_theta` and a vector with the names of the parameters to be fixed with name    `fix_theta`; the second option is to handle the individual parameters, by passing the names `thetan` where `n` is the number of the parameter to pass the starting value or to be fixed. For example, to pass the starting value for `theta3` one simply pass `start_theta3`, and to fix `theta2`, one simply pass `fix_theta2`.
-#' @param smoothness_upper_bound Upper bound for `nu`, when `nu` is the smoothness parameter, or for `alpha - d/2` when `alpha` is the smoothness parameter, or for `max\{alpha - d/2, beta - d/2)` for intrinsic models.
+#' @param smoothness_upper_bound Upper bound for `nu`, when `nu` is the smoothness parameter, or for `alpha - d/2` when `alpha` is the smoothness parameter, or for `max\{alpha - d/2, beta - d/2)` for intrinsic models. 
+#' For intrinsic models, an estimated `alpha` is also limited to values where the 
+#' likelihood is numerically accurate, which are at most 10 and smaller if the 
+#' mesh is fine compared to `1/kappa` or if `beta` is large.
 #' @param parallel logical. Indicating whether to use optimParallel or not.
 #' @param n_cores Number of cores to be used if parallel is true.
 #' @param optim_controls Additional controls to be passed to `optim` or `optimParallel`.
@@ -558,6 +569,10 @@ rspde_lme <- function(formula,
         model_tmp$make_A <- NULL    
     }
 
+    if (isTRUE(mean_correction) && inherits(model, "intrinsicCBrSPDEobj")) {
+      check_hr_covariates(X_cov, repl, y_resp)
+    }
+
     like_aux <- create_likelihood(model = model, model_options = model_options, y_resp = y_resp, X_cov = X_cov, A_list = A_list,
                                     repl = repl, start_values = start_values, mean_correction = mean_correction,
                                     smoothness_upper_bound = smoothness_upper_bound,
@@ -679,6 +694,11 @@ rspde_lme <- function(formula,
       if (is.null(l_tmp)) {
         return(10^100)
       }
+      if (!all(is.finite(l_tmp))) {
+        # optim cannot handle non-finite values
+        record_issue("error", simpleError("Non-finite value of the likelihood."))
+        return(10^100)
+      }
       return(l_tmp)
     }
 
@@ -693,6 +713,8 @@ rspde_lme <- function(formula,
         }
         cl <- parallel::makeCluster(n_cores)
         parallel::setDefaultCluster(cl = cl)
+        # the likelihoods are evaluated in parallel, so use one thread in each
+        parallel::clusterCall(cl, options, rSPDE.max.threads = 1L)
   
         parallel::clusterExport(cl, "y_resp", envir = environment())
         parallel::clusterExport(cl, "model_tmp", envir = environment())
@@ -1048,6 +1070,23 @@ rspde_lme <- function(formula,
     coeff_meas <- coeff_results$coeff_meas
     coeff_random <- coeff_results$coeff_random
     coeff_fixed <- coeff_results$coeff_fixed      
+    if (!is.null(like_aux$alpha_limit)) {
+      pars <- unlist(coeff_random)
+      names(pars) <- sub(" .*", "", names(pars))
+      lim <- like_aux$alpha_limit(pars[c("alpha", "kappa", "beta")])
+      if (isTRUE(estimate_pars[["alpha"]])) {
+        if (lim$alpha > lim$limit - 0.05) {
+          warning("The estimate of alpha is at the limit ", lim$limit, 
+                  ", which is the largest value where the likelihood is ",
+                  "numerically accurate for this mesh and the estimated kappa ",
+                  "and beta. The likelihood may be larger for larger alpha.")
+        }
+      } else if (lim$alpha > lim$limit) {
+        warning("The likelihood may be numerically inaccurate, since alpha is ",
+                "larger than ", lim$limit, ", which is the largest value where ",
+                "it is accurate for this mesh, kappa and beta.")
+      }
+    }
     std_meas <- coeff_results$std_meas
     std_random <- coeff_results$std_random
     std_fixed <- coeff_results$std_fixed
@@ -1754,7 +1793,7 @@ predict.rspde_lme <- function(object,
       !is.null(precomputed$Q)) {
     new_rspde_obj <- precomputed$new_rspde_obj
     Q <- precomputed$Q
-    mu_corr <- if (!is.null(precomputed$mu_corr)) precomputed$mu_corr else 0
+    mu_corr <- precomputed$mu_corr
     have_precomputed_Q <- TRUE
   } else {
     # Get parameters from object$coeff$random_effects or
@@ -1769,11 +1808,7 @@ predict.rspde_lme <- function(object,
     # Update the model with all available parameters
     new_rspde_obj <- do.call(update, c(list(object$latent_model), update_params))
 
-    if (object$mean_correction) {
-      mu_corr <- new_rspde_obj$mean_correction(full = TRUE)
-    } else {
-      mu_corr <- 0
-    }
+    mu_corr <- NULL
     have_precomputed_Q <- FALSE
   }
 
@@ -1834,6 +1869,31 @@ predict.rspde_lme <- function(object,
       }
   }
 
+  ## For intrinsic models with beta < 1, the constant part of the field is
+  ## represented by an additional latent variable with a flat prior, as in the
+  ## likelihood.
+  add_constant <- inherits(new_rspde_obj, "intrinsicCBrSPDEobj") &&
+    intrinsic_add_constant(new_rspde_obj, object$mean_correction)
+  if (add_constant) {
+    Q_model <- Q
+    Q <- bdiag(Q, Matrix(0, 1, 1, sparse = TRUE))
+    Aprd <- cbind(Aprd, 1)
+  }
+  if (object$mean_correction) {
+    ## Variances for the mean of the extreme value model. If they were computed
+    ## earlier, they can be used if they cover the prediction locations.
+    M_prd <- intrinsic_pattern(list(Aprd), new_rspde_obj$n)
+    if (is.null(mu_corr) || sum(M_prd * mu_corr$M) != sum(M_prd)) {
+      mu_corr <- intrinsic_variogram_setup(new_rspde_obj, 
+                                           c(object$A_list, list(Aprd)))
+    }
+    mean_prd <- intrinsic_hr_mean(mu_corr, Aprd, sigma_e)
+    ## The value of the field at the reference node has intensity exp(-c)
+    tilt <- intrinsic_node_vector(new_rspde_obj, add_constant)
+  } else {
+    tilt <- 0
+  }
+
   for (repl_y in u_repl) {
     idx_repl <- repl_vec == repl_y
 
@@ -1879,8 +1939,11 @@ predict.rspde_lme <- function(object,
         }
     }
     
+    if (add_constant) {
+      A_repl <- cbind(A_repl, 1)
+    }
     if(object$mean_correction) {
-        y_repl <- y_repl - A_repl %*% mu_corr
+        y_repl <- y_repl - intrinsic_hr_mean(mu_corr, A_repl, sigma_e)
     }
     if (!is.null(hybrid_mu)) {
         ## Centre observations by the hybrid deterministic mean so that
@@ -1906,7 +1969,7 @@ predict.rspde_lme <- function(object,
     ## previous behaviour; for well-conditioned systems the result is
     ## identical.
     solveQ <- function(b) solve(Q_xgiveny, b, tol = 0)
-    mu_krig <- solveQ(as.vector(t(A_repl) %*% y_repl / sigma_e^2))
+    mu_krig <- solveQ(as.vector(t(A_repl) %*% y_repl / sigma_e^2) - tilt)
 
     mu_krig <- Aprd %*% mu_krig
 
@@ -1915,8 +1978,8 @@ predict.rspde_lme <- function(object,
     mu_krig <- mu_prd + mu_krig
 
     if(object$mean_correction) {
-        mu_krig <- mu_krig + Aprd %*% mu_corr
-        mu_re <- mu_re + Aprd %*% mu_corr
+        mu_krig <- mu_krig + mean_prd
+        mu_re <- mu_re + mean_prd
     }
     if (!is.null(hybrid_mu)) {
         ## Same kronecker handling as above: pick the first n_mu columns
@@ -2003,7 +2066,7 @@ predict.rspde_lme <- function(object,
   if (isTRUE(precompute_data)) {
     out$precomputed_data <- list(
       new_rspde_obj = new_rspde_obj,
-      Q             = Q,
+      Q             = if (add_constant) Q_model else Q,
       mu_corr       = mu_corr
     )
   }

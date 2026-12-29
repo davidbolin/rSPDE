@@ -3608,7 +3608,7 @@ get_model_starting_values <- function(model, model_options, y_resp, parameteriza
     starting_values["kappa_mu"] <- log(max(kmu[1], 1e-5))
   }
 
-  starting_values["sigma_e"] <- log(0.1 * sd(y_resp))
+  starting_values["sigma_e"] <- log(0.1 * sd(y_resp, na.rm = TRUE))
 
   # Update starting values with model_options if provided
   if (!is.null(model_options)) {
@@ -4290,6 +4290,24 @@ create_likelihood <- function(model, model_options, y_resp,
   # Whether the model is a hybrid SPDE model with a non-zero mean.
   is_hybrid <- inherits(model, "hybrid_spde")
 
+  # For intrinsic models, alpha is limited to values where the likelihood is
+  # numerically accurate, which depends on the mesh, kappa and beta.
+  alpha_limit <- NULL
+  if (inherits(model, "intrinsicCBrSPDEobj")) {
+    l_range <- intrinsic_eigen_range(model$C, model$G, model$d)
+    # pars is a list with the parameters that differ from the model
+    alpha_limit <- function(pars) {
+      p <- model[c("alpha", "kappa", "beta")]
+      for (name in intersect(names(pars), names(p))) {
+        p[[name]] <- pars[[name]]
+      }
+      list(alpha = p$alpha,
+           limit = intrinsic_alpha_limit(l_range, kappa = p$kappa,
+                                         beta = p$beta))
+    }
+  }
+  limit_alpha <- !is.null(alpha_limit) && isTRUE(estimate_params[["alpha"]])
+
   # Create the likelihood function
   likelihood <- function(theta) {
     # Create a working copy of the model
@@ -4309,6 +4327,17 @@ create_likelihood <- function(model, model_options, y_resp,
     # Check for early return (e.g., nu at upper bound for rSPDEobj1d)
     if(!is.null(result$early_return)) {
       return(result$early_return)
+    }
+
+    # Above the limit, use the likelihood at the limit with a penalty. Rejecting
+    # the values instead can make the line search of L-BFGS-B stop directly.
+    penalty <- 0
+    if (limit_alpha) {
+      lim <- alpha_limit(result$args_list)
+      if (lim$alpha > lim$limit) {
+        result$args_list$alpha <- max(lim$limit - 1e-5, 1e-5)
+        penalty <- 100 * (lim$alpha - lim$limit)^2
+      }
     }
 
     # Update the model with the extracted parameters
@@ -4369,12 +4398,13 @@ create_likelihood <- function(model, model_options, y_resp,
     # Call the auxiliary likelihood function with the appropriate arguments
     loglik <- do.call(aux_lik_fun, aux_args)
 
-    return(-loglik)
+    return(-loglik + penalty)
   }
   
   # Return both the likelihood function and parameter estimation flags
   return(list(
     likelihood = likelihood,
+    alpha_limit = alpha_limit,
     estimate_params = estimate_params,
     n_coeff_nonfixed = n_coeff_nonfixed
   ))

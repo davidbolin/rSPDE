@@ -695,7 +695,12 @@ intrinsic.matern.operators <- function(kappa,
   tau <- rspde_check_user_input(tau, "tau", 0)
 
   alpha <- rspde_check_user_input(alpha, "alpha", 0)
-  alpha <- min(alpha, 10)
+  if (alpha > intrinsic_alpha_max) {
+    warning("alpha is larger than ", intrinsic_alpha_max, 
+            ", which is the largest supported value. Using alpha = ",
+            intrinsic_alpha_max, ".")
+    alpha <- intrinsic_alpha_max
+  }
 
   #beta <- rspde_check_user_input(beta, "beta", lower_bound = 0, upper_bound = 1+d/2)
   beta <- rspde_check_user_input(beta, "beta", lower_bound = 0)
@@ -889,43 +894,32 @@ intrinsic.matern.operators <- function(kappa,
       if(index < 1 || index > n) {
           stop("Index out of bounds.")
       }
-      if(!full) {
-          out <- rep(0,n)    
-      }
-      
+      # The variogram Var(u(s) - u(s0)) of each block, where s0 is the node with
+      # the given index. For the intrinsic blocks, this is the variance of the
+      # field conditionally on being zero at s0. The blocks are proper if the
+      # power of the intrinsic part is below one, and then it is not.
+      singular <- if(kappa == 0) alpha + beta >= 1 else beta >= 1
+      vars <- matrix(0, n, m)
       for(i in 1:m) {
           if(return_block_list) { 
-              QQ <- Q[[i]][-index,-index]
+              QQ <- Q[[i]]
           } else {
-              ind <- setdiff((1+n*(i-1)) : (n*i), n*(i-1) + index)
+              ind <- (1+n*(i-1)) : (n*i)
               QQ <- Q[ind,ind]
           }
-          
-          
-          if(full) {
-              vec <- rep(0,n)
-              tryCatch(
-                  expr = {
-                      vec[-index] <- -diag(MetricGraph::selected_inv(QQ))/2},
-                  error = function(e) {
-                      vec[-index] = -diag(solve(QQ))/2
-                  }
-              ) 
-              if(i == 1) {
-                  out <- vec 
-              } else {
-                  out <- c(out,vec)    
-              }
+          if(singular) {
+              vars[-index, i] <- selected_inv_diag(QQ[-index,-index])
           } else {
-              tryCatch(
-                  expr = {out[-index] <- out[-index] - diag(MetricGraph::selected_inv(QQ))/2},
-                  error = function(e) {
-                      out[-index] <- out[-index] - diag(solve(QQ))/2
-                  }
-              )    
+              v <- selected_inv_diag(QQ)
+              cov.index <- as.vector(solve(QQ, as.numeric(seq_len(n) == index)))
+              vars[, i] <- v + v[index] - 2*cov.index
+              vars[index, i] <- 0
           }
-          
-          
+      }
+      if(full) {
+          out <- -as.vector(vars)/2
+      } else {
+          out <- -rowSums(vars)/2
       }
     return(out)
   }
@@ -1298,8 +1292,11 @@ precision.intrinsicCBrSPDEobj <- function(object,
 #' @param posterior_samples If `TRUE`, posterior samples will be returned.
 #' @param n_samples Number of samples to be returned. Will only be used if `sampling` is `TRUE`.
 #' @param only_latent Should the posterior samples be only given to the laten model?
-#' @param mean_correction Should mean correction be used for extreme value models?
-#' @param ind_mean Index of the mesh node to condition on for the mean correction.
+#' @param mean_correction Should the extreme value model be used? If TRUE, the 
+#' predictions are based on the conditional distributions of the 
+#' Brown-Resnick model with the variogram of the field. Default FALSE.
+#' @param ind_mean Index of the mesh node used as reference in the computations 
+#' for the mean correction. The result does not depend on this choice.
 #' @param ... further arguments passed to or from other methods.
 #' @return A list with elements
 #' \item{mean }{The kriging predictor (the posterior mean of u|Y).}
@@ -1385,10 +1382,35 @@ predict.intrinsicCBrSPDEobj <- function(object,
         }
     }
     if(mean_correction) {
-        mu <- mu  - 0.5*sigma.e^2 + object$mean_correction(full=TRUE, index = ind_mean)
-    } 
+        if(length(sigma.e) > 1) {
+            stop("mean_correction = TRUE requires a single value of sigma.e.")
+        }
+        if(no_nugget) {
+            stop("mean_correction = TRUE requires that sigma.e is positive.")
+        }
+        setup <- intrinsic_variogram_setup(object, list(A, Aprd), 
+                                           index = ind_mean)
+        Y <- Y - intrinsic_hr_mean(setup, A, sigma.e)
+        mean_prd <- intrinsic_hr_mean(setup, Aprd, sigma.e)
+    } else {
+        mean_prd <- rep(0, dim(Aprd)[1])
+    }
      
     if (!no_nugget) {
+        add_constant <- intrinsic_add_constant(object, mean_correction)
+        if(mean_correction) {
+            # the value of the field at the node has intensity exp(-c)
+            tilt <- intrinsic_node_vector(object, add_constant, ind_mean)
+        } else {
+            tilt <- 0
+        }
+        if(add_constant) {
+            # the last element of the latent field is a constant with flat prior
+            object$Q <- bdiag(object$Q, Matrix(0, 1, 1, sparse = TRUE))
+            A <- cbind(A, 1)
+            Aprd <- cbind(Aprd, 1)
+            mu <- c(mu, 0)
+        }
         Q <- object$Q
         
         Q.p <- (t(A) %*% Q.e %*% A) + Q
@@ -1402,9 +1424,9 @@ predict.intrinsicCBrSPDEobj <- function(object,
         di[ind] <- 1/diag_L[ind]
         Di<- Diagonal(length(ind),di)
     
-        mu_xgiveny <- mu + t(P)%*%solve(t(L), Di %*% solve(L, P %*% (as.vector(t(A) %*% (Y - A %*% mu) / sigma.e^2) )))
+        mu_xgiveny <- mu + t(P)%*%solve(t(L), Di %*% solve(L, P %*% (as.vector(t(A) %*% (Y - A %*% mu) / sigma.e^2) - tilt)))
     
-        out$mean <- as.vector(Aprd %*% mu_xgiveny)
+        out$mean <- as.vector(Aprd %*% mu_xgiveny) + mean_prd
         
         if (compute.variances) {
             out$variance <- diag(Aprd %*% t(P)%*%solve(t(L), Di %*% solve(L, P %*% t(Aprd)) ))
@@ -1435,7 +1457,7 @@ predict.intrinsicCBrSPDEobj <- function(object,
             X <- as.matrix(t(P)%*%solve(t(L), Di.sqrt %*% Z))
             
             X <- X + kronecker(as.matrix(mu_xgiveny), matrix(rep(1,n_samples),1,n_samples))
-            X <- Aprd %*% X
+            X <- Aprd %*% X + mean_prd
             if (!only_latent) {
                 X <- X + matrix(rnorm(n_samples * dim(Aprd)[1], sd = sigma.e), nrow = dim(Aprd)[1])
             }
@@ -1593,6 +1615,220 @@ intrinsic.loglike <- function(object,
     return(as.double(log_likelihood))
 }
 
+# Largest value of alpha supported by intrinsic.matern.operators()
+intrinsic_alpha_max <- 10
+
+#' Range of the positive eigenvalues of the discretized negative Laplacian
+#' @param C,G Mass matrix and stiffness matrix.
+#' @param d Dimension of the domain.
+#' @return Vector with approximations of the smallest positive eigenvalue, which
+#' is the value for a square with the same volume, and the largest eigenvalue,
+#' which is computed with power iterations.
+#' @noRd
+intrinsic_eigen_range <- function(C, G, d) {
+    c0 <- Matrix::rowSums(C)
+    v <- cos(seq_along(c0)^2) # a fixed vector which is not smooth
+    lmax <- 0
+    for(i in 1:50) {
+        v <- as.vector(G %*% v) / c0
+        lmax <- sqrt(sum(c0 * v^2))
+        v <- v / lmax
+    }
+    return(c(pi^2 / sum(c0)^(2/d), lmax))
+}
+
+#' Largest value of alpha for which the likelihood is numerically accurate
+#'
+#' The rounding errors of the likelihood are determined by the condition number 
+#' of the precision matrix, which is approximately 
+#' ((kappa^2 + l2)/(kappa^2 + l1))^alpha * (l2/l1)^beta, where l1 and l2 are the
+#' smallest and largest positive eigenvalues of the discretized Laplacian. For 
+#' fractional powers, the matrices have the powers rounded up. 
+#' @param l_range The result from intrinsic_eigen_range().
+#' @param kappa,beta Parameters of the model.
+#' @return The largest value, which is an integer, at most intrinsic_alpha_max.
+#' @noRd
+intrinsic_alpha_limit <- function(l_range, kappa, beta) {
+    log_max <- 14.5
+    log_q <- log10((kappa^2 + l_range[2]) / (kappa^2 + l_range[1]))
+    log_b <- ceiling(beta) * log10(l_range[2] / l_range[1])
+    return(min(intrinsic_alpha_max, max(0, floor((log_max - log_b) / log_q))))
+}
+
+#' Cholesky factorization where CHOLMOD chooses between the supernodal and the
+#' simplicial method. The supernodal one is much faster for large alpha.
+#' @noRd
+intrinsic_cholesky <- function(Q) {
+    Matrix::Cholesky(Matrix::forceSymmetric(Q), perm = TRUE, LDL = FALSE,
+                     super = NA)
+}
+
+#' Log-determinant of the triangular factor from intrinsic_cholesky()
+#' @noRd
+half_logdet <- function(R) {
+    as.numeric(determinant(R, logarithm = TRUE, sqrt = TRUE)$modulus)
+}
+
+#' Selected inverse of a sparse symmetric positive definite matrix
+#'
+#' Throws an error if the matrix is not numerically positive definite. The option
+#' `rSPDE.max.threads` is the maximal number of threads, where the default 0 is
+#' the default of OpenMP, which is set by OMP_NUM_THREADS.
+#' @param Q A sparse symmetric positive definite matrix.
+#' @param M A sparse symmetric matrix which is non-zero at the elements of the 
+#' inverse to compute.
+#' @return A list with `V`, a sparse symmetric matrix with the elements of the
+#' inverse, and `ld`, half of the log-determinant of Q.
+#' @noRd
+selected_inv <- function(Q, M) {
+    # include the pattern, with explicit zeros, in the matrix to factorize
+    R <- intrinsic_cholesky(Q + 0*M)
+    V <- excursions::selected.inverse(
+        L = R, pattern = M, max.threads = getOption("rSPDE.max.threads", 0))
+    return(list(V = V, ld = half_logdet(R)))
+}
+
+#' Diagonal of the inverse of a sparse symmetric positive definite matrix
+#' @param Q A sparse symmetric positive definite matrix.
+#' @return The diagonal of the inverse.
+#' @noRd
+selected_inv_diag <- function(Q) {
+    Matrix::diag(selected_inv(Q, Diagonal(nrow(Q)))$V)
+}
+
+#' Should a flat constant be added to the field?
+#'
+#' The models with beta > 0 are intrinsic, and only the distribution of the 
+#' contrasts of the field is specified. The same holds for the extreme value 
+#' models (mean_correction = TRUE) for all beta, since these only depend on the 
+#' variogram. For beta < 1, the precision matrices of the blocks have full rank 
+#' and the variance of the constant is an artefact of the rational approximation. 
+#' It is removed by adding a constant with a flat prior to the field. For 
+#' beta >= 1, the blocks are intrinsic so this is not needed.
+#' @param object The model object from intrinsic.matern.operators()
+#' @param mean_correction Is mean correction used?
+#' @return TRUE or FALSE
+#' @noRd
+intrinsic_add_constant <- function(object, mean_correction = FALSE) {
+    object$beta < 1 && (object$beta > 0 || isTRUE(mean_correction))
+}
+
+#' Sparsity pattern of the products of the rows of observation matrices
+#' @param A_list List of observation matrices for the blocks or for one block.
+#' @param n The number of mesh nodes.
+#' @return A sparse matrix of ones.
+#' @noRd
+intrinsic_pattern <- function(A_list, n) {
+    M <- Diagonal(n)
+    for(A in unique(A_list)) {
+        A <- abs(A[, seq_len(n), drop = FALSE])
+        M <- M + Matrix::crossprod(A)
+    }
+    M <- as(as(Matrix::drop0(M), "generalMatrix"), "CsparseMatrix")
+    M@x <- rep(1, length(M@x))
+    return(M)
+}
+
+#' Quantities needed to evaluate the variogram of the approximation
+#' 
+#' Computes what is needed to evaluate Var(u(s) - u(s0)) at the locations of the
+#' observation matrices, where s0 is a mesh node and u is the finite element 
+#' approximation, i.e., the sum of the blocks.
+#' @param object The model object from intrinsic.matern.operators()
+#' @param A_list List of observation matrices.
+#' @param index Index of the mesh node s0.
+#' @return A list which is used by intrinsic_hr_mean(). The element `ld` is half
+#' of the log-determinant of the precision matrix, where the node s0 is removed
+#' from each block if beta >= 1.
+#' @noRd
+intrinsic_variogram_setup <- function(object, A_list, index = 1) {
+    n <- object$n
+    M <- intrinsic_pattern(A_list, n)
+    V <- 0*M
+    cov.index <- rep(0, n)
+    ld <- 0
+    for(i in seq_len(object$m)) {
+        if(object$return_block_list) {
+            Q <- object$Q[[i]]
+        } else {
+            ind <- n*(i-1) + seq_len(n)
+            Q <- object$Q[ind, ind]
+        }
+        if(object$beta >= 1) {
+            # covariance conditionally on zero at s0, which has the same variogram
+            Vi <- selected_inv(Q[-index, -index], M[-index, -index])
+            # put back the node
+            E <- Diagonal(n)[, -index, drop = FALSE]
+            V <- V + E %*% Vi$V %*% t(E)
+        } else {
+            Vi <- selected_inv(Q, M)
+            V <- V + Vi$V
+            cov.index <- cov.index + 
+                as.vector(solve(Q, as.numeric(seq_len(n) == index)))
+        }
+        ld <- ld + Vi$ld
+    }
+    return(list(V = V, M = M, cov.index = cov.index, index = index, n = n,
+                ld = ld))
+}
+
+#' Mean of the observations for the extreme value models
+#'
+#' The mean is -Var(Y(s) - u(s0))/2, where Y(s) = u(s) + e(s) is the field with
+#' measurement noise. 
+#' @param setup Output from intrinsic_variogram_setup()
+#' @param A Observation matrix
+#' @param sigma_e The standard deviation of the measurement noise.
+#' @return Vector with the mean.
+#' @noRd
+intrinsic_hr_mean <- function(setup, A, sigma_e) {
+    A <- A[, seq_len(setup$n), drop = FALSE]
+    v <- Matrix::rowSums((A %*% setup$V) * A) - 
+        2*as.vector(A %*% setup$cov.index) + setup$cov.index[setup$index]
+    return(-(as.vector(v) + sigma_e^2)/2)
+}
+
+#' Vector that extracts the value of the field at the node s0
+#' @param object The model object from intrinsic.matern.operators()
+#' @param add_constant Is a constant added as the last latent variable?
+#' @param index Index of the mesh node s0.
+#' @noRd
+intrinsic_node_vector <- function(object, add_constant, index = 1) {
+    e <- rep(0, object$n*object$m)
+    e[object$n*(seq_len(object$m) - 1) + index] <- 1
+    return(c(e, rep(1, add_constant)))
+}
+
+#' Check that the covariates can be used with mean correction
+#'
+#' The exponent measure density satisfies lambda(y + c) = exp(-c) lambda(y), so 
+#' the likelihood is unbounded if a linear combination of the covariates is 
+#' constant within all replicates.
+#' @param X_cov Matrix of covariates.
+#' @param repl Vector of replicates.
+#' @param y_resp The response, where missing values are not used.
+#' @noRd
+check_hr_covariates <- function(X_cov, repl, y_resp) {
+    if(is.null(X_cov) || ncol(X_cov) == 0) {
+        return(invisible(NULL))
+    }
+    use <- !is.na(y_resp) & stats::complete.cases(X_cov)
+    X <- as.matrix(X_cov)[use, , drop = FALSE]
+    scale <- sqrt(colSums(X^2))
+    X <- X[, scale > 0, drop = FALSE]
+    X <- sweep(X, 2, scale[scale > 0], "/")
+    r <- as.character(repl)[use]
+    X.c <- X - rowsum(X, r)[r, , drop = FALSE] / as.vector(table(r)[r])
+    rank <- function(x) sum(svd(x, nu = 0, nv = 0)$d > 1e-8)
+    if(rank(X.c) < rank(X)) {
+        stop("Models with mean_correction = TRUE cannot have an intercept, or ",
+             "other covariates that are constant within each replicate, since ",
+             "the likelihood of the extreme value model is then unbounded. ",
+             "Remove the intercept by using, for example, y ~ -1.")
+    }
+    invisible(NULL)
+}
+
 #' @noRd
 aux_lme_intrinsic.loglike <- function(object, y, X_cov, repl, A_list, sigma_e, 
                                       beta_cov, mean_correction) {
@@ -1606,7 +1842,7 @@ aux_lme_intrinsic.loglike <- function(object, y, X_cov, repl, A_list, sigma_e,
             return(NULL)
         }
     )
-    if (is.null(l_tmp)) {
+    if (is.null(l_tmp) || !all(is.finite(l_tmp))) {
         return(-10^100)
     }
     return(l_tmp)
@@ -1617,111 +1853,136 @@ aux_lme_intrinsic.loglike <- function(object, y, X_cov, repl, A_list, sigma_e,
 aux2_lme_intrinsic.loglike <- function(object, y, X_cov, repl, A_list, sigma_e, 
                                        beta_cov, mean_correction) {
     
-    #compute prior log determinant
     Q <- object$Q
-    R <- Cholesky(Q, perm = TRUE, LDL = TRUE)
-    diag_L <- diag(R)
+    n <- object$n
+    m <- object$m
+    
+    # Compute the prior log determinant. For beta >= 1, each block is singular
+    # with the constant vectors as null space, and its generalized determinant is
+    # n times the determinant obtained when one node is removed. Removing the 
+    # node before the factorization avoids pivots that are zero.
     if(object$beta >= 1) {
-        ind.Q <- diag_L > sort(diag_L)[object$m]      
+        pin <- n*(seq_len(m) - 1) + 1
+        nz <- m
     } else {
-        ind.Q <- rep(TRUE, length(diag_L))
+        pin <- integer(0)
+        nz <- 0
     }
-    #ind.Q <- diag_L > 1e-10
-    nz <- sum(!ind.Q)
-    prior.ld <- 0.5*(sum(log(diag_L[ind.Q])) + nz*log(object$n))
-    
-    #ev <- eigen(Q)$values
-    #prior.ld2 <- 0.5*sum(log(ev[ev > .Machine$double.eps^0.5]))
-    #cat("ld diff : ", prior.ld - prior.ld2,"\n")
-    
-    #prior.ld <- 0.5*sum(log(diag_L[diag_L > .Machine$double.eps^0.5]))
-    
-    #prior.ld <- 0.5*precision(object, ld = TRUE)
     if(mean_correction) {
-        mean_latent <- -0.5*sigma_e^2 + object$mean_correction(full=TRUE, index = 1)
+        # the matrices are also factorized here
+        setup <- intrinsic_variogram_setup(object, A_list)
+        prior.ld <- setup$ld
     } else {
-        mean_latent <- rep(0,dim(Q)[1])
+        Q.pin <- if(nz > 0) Q[-pin, -pin] else Q
+        prior.ld <- half_logdet(intrinsic_cholesky(Q.pin))
+    }
+    prior.ld <- prior.ld + 0.5*nz*log(n)
+    
+    # For beta < 1, project onto the contrasts by adding a constant with a flat 
+    # prior as the last element of the latent field.
+    add_constant <- intrinsic_add_constant(object, mean_correction)
+    if(add_constant) {
+        Q <- bdiag(Q, Matrix(0, 1, 1, sparse = TRUE))
+    }
+    N <- dim(Q)[1]
+    
+    # The null space of the posterior precision consists of the vectors that are 
+    # constant in each block and sum to zero over the blocks, so the field is 
+    # fixed at one node in all blocks but one. With the same normalization as in
+    # the prior, this gives a factor n per block and no dependence on m. The 
+    # likelihood does not depend on which solution is used for the mean.
+    pin.p <- pin[-1]
+    nz.p <- length(pin.p)
+    keep <- setdiff(seq_len(N), pin.p)
+    
+    if(mean_correction) {
+        # extracts the value of the field at the first node
+        e.node <- intrinsic_node_vector(object, add_constant)
+    }
+    
+    # Subtract the covariates and remove missing values
+    if (ncol(X_cov) > 0) {
+        y <- y - as.vector(X_cov %*% beta_cov)
     }
     repl_val <- unique(repl)
+    y_list <- lapply(repl_val, function(i) {
+        y_tmp <- y[repl %in% i]
+        y_tmp[!is.na(y_tmp)]
+    })
     
     l <- 0
     
-    for (i in repl_val) {
-        ind_tmp <- (repl %in% i)
-        y_tmp <- y[ind_tmp]
-        
-        if (ncol(X_cov) == 0) {
-            X_cov_tmp <- 0
-        } else {
-            X_cov_tmp <- X_cov[ind_tmp, , drop = FALSE]
+    # The replicates with the same observation matrix are treated jointly
+    for (ind in group_equal(A_list[as.character(repl_val)])) {
+        A <- A_list[[as.character(repl_val[ind[1]])]]
+        v <- do.call(cbind, y_list[ind])
+        n.o <- nrow(v)
+        n.r <- ncol(v)
+        if(n.o == 0) {
+            next # replicates without observations
         }
         
-        na_obs <- is.na(y_tmp)
+        A.p <- if(add_constant) cbind(A, 1) else A
+        R.p <- intrinsic_cholesky((Q + t(A.p) %*% A.p / sigma_e^2)[keep, keep])
+        posterior.ld <- half_logdet(R.p) + 0.5*nz.p*log(n)
         
-        y_ <- y_tmp[!na_obs]
-        
-        n.o <- length(y_)
-        if(i==repl_val[1]) {
-            A_tmp <- A_list[[as.character(i)]]
-            A1 <- A_tmp
-            update_chol <- TRUE
-        } else {
-            A_tmp <- A_list[[as.character(i)]]
-            if(all.equal(A1,A_tmp) == TRUE) {
-                update_chol <- FALSE
-            } else {
-                update_chol <- TRUE
-            }
+        if(mean_correction) {
+            v <- v - intrinsic_hr_mean(setup, A, sigma_e)
         }
-        #cat("i = ", repl_val, ", update_chol = ", update_chol, "\n")
+        mu.p <- matrix(0, N, n.r)
+        rhs <- as.matrix(t(A.p) %*% v) / sigma_e^2
+        mu.p[keep, ] <- as.matrix(solve(R.p, rhs[keep, , drop = FALSE], 
+                                        system = "A"))
+        v <- v - as.matrix(A.p %*% mu.p)
         
-        if(update_chol) {
-            Q.p <- Q + t(A_tmp) %*% A_tmp / sigma_e^2
-            R.p <- Matrix::Cholesky(Q.p, perm = TRUE, LDL = TRUE)
-            #D <- expand1(R.p, which = "D")
-            diag_L <- diag(R.p)
-            #ind <- diag_L > .Machine$double.eps^0.5
-            if(nz>1){
-                ind <- diag_L > sort(diag_L)[nz-1]    
-            } else {
-                ind <- rep(TRUE,length(diag_L))
-            }
-            
-            nz.p <- sum(!ind)
-            posterior.ld <- 0.5*(sum(log(diag_L[ind])) + log(object$m*object$n^nz.p))
-            
-            #ev <- eigen(Q.p)$values
-            #posterior.ld2 <- 0.5*sum(log(ev[ev > .Machine$double.eps^0.5]))
-            #cat("ld post diff : ", posterior.ld - posterior.ld2,"\n")
-            
+        l <- l + n.r * (prior.ld - posterior.ld - n.o * log(sigma_e) -
+                            0.5 * n.o * log(2 * pi)) -
+            0.5 * (sum(mu.p * as.matrix(Q %*% mu.p)) + sum(v^2) / sigma_e^2) 
         
-            P <- expand1(R.p, which = "P1")
-            L <- expand1(R.p, which = "L1")
-            di <- rep(0,length(ind))
-            di[ind] <- 1/diag_L[ind]
-            Di<- Diagonal(length(ind),di)
-        }
-     
-        l <- l + prior.ld - posterior.ld - n.o * log(sigma_e)
-        
-        v <- y_
-        
-        if (ncol(X_cov) > 0) {
-            X_cov_tmp <- X_cov_tmp[!na_obs, , drop = FALSE]
-            # X_cov_tmp <- X_cov_list[[as.character(i)]]
-            v <- v - X_cov_tmp %*% beta_cov 
+        # Normalize so that the result is the density of the contrasts of the 
+        # observations, i.e., the density of a first-order intrinsic GMRF. It is
+        # then comparable between all values of alpha and beta.
+        if(add_constant) {
+            l <- l + n.r * 0.5 * log(2 * pi * n.o)
+        } else if(nz > 0) {
+            l <- l + n.r * 0.5 * log(2 * pi * n.o / n)
         }
         
-        #mu.p <- mean_latent + solve(R.p, as.vector(t(A_tmp) %*% (v - A_tmp %*% mean_latent) / sigma_e^2), system = "A")
-        mu.p <- 0*mean_latent + t(P)%*%solve(t(L), Di %*% solve(L, P %*% (as.vector(t(A_tmp) %*% (v - A_tmp %*% mean_latent) / sigma_e^2) )))
-        
-        v <- v - A_tmp %*% mean_latent - A_tmp %*% mu.p
-        
-        l <- l - 0.5 * (t(mu.p - 0*mean_latent) %*% Q %*% (mu.p - 0*mean_latent) + t(v) %*% v / sigma_e^2) -
-            0.5 * (n.o + nz - nz.p) * log(2 * pi)
+        # The density above, f, has a flat prior for the value c of the field at
+        # the first node. The exponent measure density of the Husler-Reiss model
+        # has intensity exp(-c) instead, so it is E(exp(-c)|y) f(y) / sqrt(n.o). 
+        # It does not depend on the choice of the node.
+        if(mean_correction) {
+            node_var <- sum(e.node[keep] * as.vector(
+                solve(R.p, e.node[keep], system = "A")))
+            l <- l - sum(e.node * mu.p) + n.r * (node_var/2 - 0.5 * log(n.o))
+        }
     }
-    cat("alpha = ", object$alpha, ", tau = ", object$tau, ", beta =", object$beta, ", sigma_e = ", sigma_e, ", lik = ", as.double(l), "nz = ", nz, ", nz.p = ", nz.p,"\n")
     return(as.double(l))
+}
+
+#' Group equal matrices
+#' @param A_list List of matrices.
+#' @return List with the indices of the matrices in each group.
+#' @noRd
+group_equal <- function(A_list) {
+    groups <- list()
+    for(i in seq_along(A_list)) {
+        found <- FALSE
+        for(k in seq_along(groups)) {
+            A <- A_list[[groups[[k]][1]]]
+            if(identical(dim(A), dim(A_list[[i]])) && 
+               isTRUE(all.equal(A, A_list[[i]]))) {
+                groups[[k]] <- c(groups[[k]], i)
+                found <- TRUE
+                break
+            }
+        }
+        if(!found) {
+            groups[[length(groups) + 1]] <- i
+        }
+    }
+    return(groups)
 }
 
 

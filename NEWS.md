@@ -1,5 +1,25 @@
 # rSPDE (development version)
 
+* Several bug fixes for the intrinsic models in `rspde_lme()` and `predict()`,
+  concerning the normalization of the likelihood, the mean correction (which was
+  silently zero if MetricGraph was not installed), models with `beta < 1`, and
+  data with missing values or different locations for the replicates.
+  Likelihoods are now comparable between all values of `alpha` and `beta`, but
+  not with those of earlier versions. **Intrinsic models fitted with earlier
+  versions, in particular with `mean_correction = TRUE` or `beta < 1`, should be
+  refitted.** Models fitted with INLA are not affected.
+* `mean_correction = TRUE` in `rspde_lme()` now uses the exact likelihood of the
+  Hüsler-Reiss model, and `predict()` uses the corresponding conditional
+  distributions. Models with an intercept, or other covariates that are constant
+  within each replicate, give an error, since the likelihood is then unbounded.
+* When `alpha` is estimated for intrinsic models, it is now limited to values
+  where the likelihood is numerically accurate, which depend on the mesh,
+  `kappa` and `beta`, and are at most 10.
+* The likelihood of the intrinsic models is faster, in particular for large
+  `alpha`. The option `rSPDE.max.threads` sets the number of threads for the
+  mean correction.
+* The excursions package is now imported, and used for the intrinsic models.
+
 # rSPDE 2.7.0
 
 * `rspde_safe_inla()` now finds the INLA executable with INLA >= 26.11, which

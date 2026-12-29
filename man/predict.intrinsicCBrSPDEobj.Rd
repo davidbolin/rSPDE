@@ -46,9 +46,12 @@ Put to zero if the model does not have measurement noise.}
 
 \item{only_latent}{Should the posterior samples be only given to the laten model?}
 
-\item{mean_correction}{Should mean correction be used for extreme value models?}
+\item{mean_correction}{Should the extreme value model be used? If TRUE, the
+predictions are based on the conditional distributions of the
+Brown-Resnick model with the variogram of the field. Default FALSE.}
 
-\item{ind_mean}{Index of the mesh node to condition on for the mean correction.}
+\item{ind_mean}{Index of the mesh node used as reference in the computations
+for the mean correction. The result does not depend on this choice.}
 
 \item{...}{further arguments passed to or from other methods.}
 }
